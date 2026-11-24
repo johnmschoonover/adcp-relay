@@ -151,7 +151,7 @@ curl -s -H "X-Token: $RELAY_TOKEN" localhost:8080/caps | head   # what this mode
 | `PROJECTOR_MAC` | unset | Sends a Wake-on-LAN packet before power-on. |
 | `RELAY_TOKEN` | unset | Shared secret. Every request needs it as an `X-Token` header or `?token=`, except `/healthz` and the web page's sign-in routes. Unset means no authentication at all. |
 | `RELAY_PORT` / `RELAY_BIND` | `8080` / `0.0.0.0` | Listen address. |
-| `PRESETS_FILE` | unset | JSON file of presets. Without it the built-in `game` and `movie` presets are used, and edits from the web page cannot be saved. |
+| `PRESETS_FILE` | unset | JSON file of presets. Without it the built-in `game`, `movie` and `sports` presets are used, and edits from the web page cannot be saved. |
 | `UI_AUTO_LOGIN` | `open` | Which browsers are signed in to the web page without the token: `open` (any address, logged as a warning), `off`, or comma-separated networks such as `192.168.1.0/24`. |
 | `LOG_LEVEL` | `INFO` | Python logging level. The access log records paths only, never `?token=`. |
 
@@ -347,7 +347,7 @@ preset cannot cut the relay off from the projector.
 |---|---|
 | `relay.py` | The relay: HTTP routes, presets, web-page sign-in. |
 | `ui.html` | The web page, served at `/ui`. |
-| `presets.json` | Example presets (`game`, `movie`). |
+| `presets.json` | Example presets (`game`, `movie`, `sports`). |
 
 ## Not affiliated
 

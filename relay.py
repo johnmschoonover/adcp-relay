@@ -118,6 +118,12 @@ DEFAULT_PRESETS: Presets = {
         {"command": "picture_mode", "value": "reference"},
         {"command": "hdr", "value": "auto"},
     ],
+    "sports": [
+        {"command": "picture_mode", "value": "tv"},
+        {"command": "input_lag_red", "value": "off"},
+        {"command": "motionflow", "value": "smooth_low"},
+        {"command": "hdr", "value": "auto"},
+    ],
 }
 STEP_KEYS = frozenset({"command", "value", "suffix"})
 
