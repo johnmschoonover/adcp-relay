@@ -106,16 +106,17 @@ PRESET_COMMANDS = frozenset({
 DEFAULT_PRESETS: Presets = {
     "game": [
         {"command": "picture_mode", "value": "game"},
+        {"command": "input_lag_red", "value": "off"},
         {"command": "motionflow", "value": "off"},
         {"command": "real_cre", "value": "off"},
         {"command": "nr", "value": "off"},
         {"command": "mnr", "value": "off"},
-        {"command": "input_lag_red", "value": "on"},
         {"command": "hdr", "value": "auto"},
+        {"command": "input_lag_red", "value": "on"},
     ],
     "movie": [
-        {"command": "input_lag_red", "value": "off"},
         {"command": "picture_mode", "value": "reference"},
+        {"command": "input_lag_red", "value": "off"},
         {"command": "hdr", "value": "auto"},
     ],
     "sports": [

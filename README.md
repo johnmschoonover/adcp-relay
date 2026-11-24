@@ -202,7 +202,8 @@ cause trouble:
 - a picture setting above **Input** (settings are stored per input);
 - Motionflow or Reality Creation below **Input lag reduction on** (the projector
   refuses them once it is on);
-- the same setting twice (the earlier one is overridden).
+- the same setting twice (the earlier one is overridden). Input lag reduction
+  **off** followed later by **on** is not flagged: see the presets file below.
 
 **Apply now** sends the preset to the projector. **Validate** applies it and
 reads every setting back twice: right after setting it, and again after the last
@@ -263,14 +264,15 @@ starts up or has no signal.
 {
   "game": [
     {"command": "picture_mode", "value": "game"},
+    {"command": "input_lag_red", "value": "off"},
     {"command": "motionflow", "value": "off"},
     {"command": "real_cre", "value": "off"},
     {"command": "col_corr_hue", "value": "5", "suffix": "r"},
     {"command": "input_lag_red", "value": "on"}
   ],
   "movie": [
-    {"command": "input_lag_red", "value": "off"},
-    {"command": "picture_mode", "value": "reference"}
+    {"command": "picture_mode", "value": "reference"},
+    {"command": "input_lag_red", "value": "off"}
   ]
 }
 ```
@@ -279,6 +281,11 @@ Each preset is an ordered list of steps, applied top to bottom. A step has a
 `command` and a `value`, using pyadcp's command names, plus a `suffix` for
 commands that have variants (per-colour or per-input settings). `/caps` lists
 the options and suffixes your model accepts.
+
+Put **Picture mode** first, since most later settings are stored in it. A preset
+that turns Input lag reduction on should also turn it off right after Picture
+mode: otherwise pressing the button a second time finds it already on, and the
+projector refuses the Motionflow and Reality Creation steps.
 
 The relay checks the file at startup and refuses to start on a typo, including
 an unknown key in a step. Presets saved through the web page or API may only use

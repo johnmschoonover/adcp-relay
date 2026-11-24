@@ -641,7 +641,9 @@ function rowWarnings(steps) {
       if (lag >= 0) warn[i].push("Below Input lag reduction on (step " + (lag + 1) + "): the projector refuses this once it is on. Move it above.");
     }
     const later = steps.findIndex((s, j) => j > i && s[0] === cmd && (s[2] || null) === (suffix || null));
-    if (later >= 0) warn[i].push("Overridden by step " + (later + 1) + ", which sets the same thing.");
+    // Off then on is deliberate: it frees Motionflow and Reality Creation when the preset is re-applied.
+    const lagCycle = cmd === "input_lag_red" && value === "off" && later >= 0 && steps[later][1] === "on";
+    if (later >= 0 && !lagCycle) warn[i].push("Overridden by step " + (later + 1) + ", which sets the same thing.");
   });
   return warn.map(w => (w.length ? w.join(" ") : null));
 }
