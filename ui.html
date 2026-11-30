@@ -55,11 +55,18 @@ dialog { border: 1px solid var(--line); border-radius: 12px; background: var(--c
 button.danger-fill { background: var(--bad); border-color: var(--bad); color: var(--card); }
 #settings { width: min(760px, calc(100vw - 32px)); }
 .settings-scroll { max-height: min(60vh, 560px); overflow: auto; border-top: 1px solid var(--line); }
-#settingsRows tr.changed td:first-child { color: var(--accent); }
+#settingsRows tr.changed td.name { color: var(--accent); }
 #settingsRows tr.changed { background: color-mix(in srgb, var(--accent) 9%, transparent); }
-#settingsRows tr.locked td:first-child { color: var(--muted); }
+#settingsRows tr.locked td.name { color: var(--muted); }
 #settingsPending tr.changed { background: color-mix(in srgb, var(--accent) 9%, transparent); }
-#settingsPending tr.changed td:first-child { color: var(--accent); }
+#settingsPending tr.changed td.name { color: var(--accent); }
+#settings td.pick { width: 1%; padding-right: 2px; }
+#settings td.name label { cursor: pointer; }
+#settings tr.locked td.name label { cursor: default; }
+#settings input[type=checkbox] { width: 18px; height: 18px; margin: 0; accent-color: var(--accent); cursor: pointer; vertical-align: middle; }
+#settings input[type=checkbox]:disabled { cursor: default; }
+.groupcheck { display: inline-flex; align-items: center; gap: 10px; cursor: pointer; }
+.groupcount { margin-left: 10px; font-size: 13px; font-weight: 500; color: var(--muted); }
 #settingsTitle { display: flex; align-items: center; gap: 8px; }
 .namepill { display: inline-block; padding: 2px 12px; border-radius: 99px; background: var(--accent); color: var(--accent-ink);
   font-size: 15px; font-weight: 600; }
@@ -159,6 +166,9 @@ button.info { padding: 0 7px; min-width: 0; font-size: 12px; font-weight: 700; l
 @media (max-width: 560px) {
   .facts { grid-template-columns: 1fr; gap: 2px 0; }
   .facts dd { margin-bottom: 8px; }
+  #settingsRows td.now, #settingsPending td.now { white-space: normal; font-size: 12px; }
+  #settings td select { max-width: 112px; }
+  #settings td input[type=number] { width: 72px; }
   .steps, .steps tbody, .steps tr, .steps td { display: block; width: 100%; }
   .steps tr { border-top: 1px solid var(--line); padding: 6px 0; }
   .steps td { border: 0; padding: 2px 0; text-align: left !important; }
@@ -272,7 +282,7 @@ button.info { padding: 0 7px; min-width: 0; font-size: 12px; font-weight: 700; l
     <p class="muted" id="settingsNote"></p>
     <div class="settings-scroll"><table class="links"><tbody id="settingsPending"></tbody><tbody id="settingsRows"></tbody></table></div>
     <div class="row spread" style="margin-top: 12px">
-      <span class="muted" id="settingsCount">No changes</span>
+      <span class="muted" id="settingsCount">Nothing ticked</span>
       <div class="row">
         <button id="settingsCancel" type="button">Cancel</button>
         <button id="settingsApply" type="button" class="primary" disabled>Add to preset</button>
@@ -555,7 +565,6 @@ function insertStep(steps, step) {
 async function openSettings(name, onDone) {
   const steps = drafts[name];
   const d = $("settings");
-  const changes = new Map();  // key -> [cmd, value, sfx]
   const keys = [];  // [cmd, sfx, group]
   const grouped = new Set(GROUPS.flatMap(([, cmds]) => cmds));
   const others = presetCommands.filter(c => !grouped.has(c)).sort((a, b) => label(a).localeCompare(label(b)));
@@ -572,9 +581,10 @@ async function openSettings(name, onDone) {
   $("settingsNote").textContent = "Reading current values from the projector…";
   $("settingsRows").replaceChildren();
   $("settingsPending").replaceChildren();
+  const checked = new Set();  // keys ticked to add
   const updateCount = () => {
-    $("settingsCount").textContent = changes.size ? changes.size + " change" + (changes.size > 1 ? "s" : "") : "No changes";
-    $("settingsApply").disabled = !changes.size;
+    $("settingsCount").textContent = checked.size ? checked.size + " to add" : "Nothing ticked";
+    $("settingsApply").disabled = !checked.size;
   };
   updateCount();
   d.showModal();
@@ -586,79 +596,108 @@ async function openSettings(name, onDone) {
     unread = Object.values(live).filter(v => v === null).length;
   } catch (e) { $("settingsNote").textContent = "Could not read current values: " + e.message; }
   if (!d.open) return;
-  const parts = ["Change only what this preset should set; unchanged rows are left out."];
-  if (unread) parts.push(unread + " settings are greyed out on the projector right now (standby or no signal), so they start blank.");
+  const parts = ["Tick the settings this preset should set, at the value shown. Changing a value ticks it."];
+  if (unread) parts.push(unread + " settings are greyed out on the projector right now (standby or no signal), so they start blank and can be ticked once you enter a value.");
   $("settingsNote").textContent = parts.join(" ");
 
-  const rows = keys.map(([cmd, sfx, group]) => {
+  let query = "";
+  const matches = e => !query || e.search.includes(query);
+  const eligible = e => !e.locked && e.value !== "";
+  const setTicked = (e, on) => {
+    if (on) checked.add(e.key); else checked.delete(e.key);
+    e.box.checked = on;
+    e.tr.classList.toggle("changed", on);
+  };
+  const entries = keys.map(([cmd, sfx, group], i) => {
     const key = stepKey(cmd, sfx);
     const now = live[key];
-    const base = inPreset.has(key) ? inPreset.get(key) : now == null ? "" : String(now);
-    const tr = el("tr");
-    tr.dataset.group = group;
-    if (inPreset.has(key)) tr.classList.add("locked");
-    const ctl = valueControl([cmd, base, sfx], v => {
-      if (v === base || v === "") changes.delete(key); else changes.set(key, [cmd, v, sfx]);
-      tr.classList.toggle("changed", changes.has(key));
-      updateCount();
+    const locked = inPreset.has(key);
+    const value = locked ? inPreset.get(key) : now == null ? "" : String(now);
+    const title = label(cmd) + (sfx ? " · " + (SUFFIXES[sfx] || sfx) : "");
+    const e = { key, cmd, sfx, group, value, locked, search: (title + " " + cmd).toLowerCase(), tr: el("tr") };
+    e.tr.dataset.group = group;
+    if (locked) e.tr.classList.add("locked");
+    e.box = el("input", { type: "checkbox", id: "addSetting" + i, disabled: !eligible(e) });
+    e.box.setAttribute("aria-label", "Add " + title + " to the preset");
+    e.box.onchange = () => { setTicked(e, e.box.checked); refresh(); place(e, e.box); };
+    e.ctl = valueControl([cmd, value, sfx], v => {
+      e.value = v;
+      e.box.disabled = !eligible(e);
+      setTicked(e, v !== "");
+      refresh();
     });
     // Selects move on pick; number fields on Enter/blur, so they do not jump mid-typing.
-    ctl.addEventListener("change", () => place(tr, key, ctl));
-    const title = label(cmd) + (sfx ? " · " + (SUFFIXES[sfx] || sfx) : "");
-    tr.dataset.search = (title + " " + cmd).toLowerCase();
-    tr.append(
-      el("td", { textContent: title }),
-      el("td", {}, ctl),
-      el("td", { className: "now", textContent: inPreset.has(key) ? "in preset; edit it there" : now == null ? "—" : "now: " + now }),
+    e.ctl.addEventListener("change", () => place(e, e.ctl));
+    if (locked) e.ctl.disabled = true;
+    e.tr.append(
+      el("td", { className: "pick" }, e.box),
+      el("td", { className: "name" }, el("label", { htmlFor: e.box.id, textContent: title })),
+      el("td", {}, e.ctl),
+      el("td", { className: "now", textContent: locked ? "in preset; edit it there" : now == null ? "—" : "now: " + now }),
     );
-    if (inPreset.has(key)) ctl.disabled = true;
-    return tr;
+    return e;
   });
-  const pendingHead = el("tr", { className: "section" }, el("th", { colSpan: 3, textContent: "To add" }));
+  const pendingHead = el("tr", { className: "section" }, el("th", { colSpan: 4, textContent: "To add" }));
   const items = [];  // group headings and rows, in list order
-  for (const tr of rows) {
-    if (items.length === 0 || items[items.length - 1].dataset.group !== tr.dataset.group) {
-      const head = el("tr", { className: "section group" }, el("th", { colSpan: 3, textContent: tr.dataset.group }));
-      head.dataset.group = tr.dataset.group;
-      head.dataset.heading = "1";
-      items.push(head);
+  const groups = [];  // {name, head, box, count}
+  for (const e of entries) {
+    if (!groups.length || groups[groups.length - 1].name !== e.group) {
+      const g = { name: e.group, box: el("input", { type: "checkbox" }), count: el("span", { className: "groupcount" }) };
+      g.head = el("tr", { className: "section group" },
+        el("th", { colSpan: 4 }, el("label", { className: "groupcheck" }, g.box, e.group), g.count));
+      g.box.onchange = () => {
+        const scope = entries.filter(x => x.group === g.name && eligible(x) && matches(x));
+        for (const x of scope) setTicked(x, g.box.checked);
+        refresh();
+        for (const x of scope) place(x, null);
+      };
+      groups.push(g);
+      items.push(g.head);
     }
-    items.push(tr);
+    items.push(e.tr);
   }
-  const syncHeadings = () => {
-    for (const head of items.filter(i => i.dataset.heading)) {
-      head.hidden = !rows.some(r => r.dataset.group === head.dataset.group && r.parentNode === $("settingsRows") && !r.hidden);
+  function refresh() {
+    updateCount();
+    for (const g of groups) {
+      const mine = entries.filter(x => x.group === g.name && matches(x));
+      const scope = mine.filter(eligible);
+      const n = scope.filter(x => checked.has(x.key)).length;
+      g.head.hidden = !mine.length;
+      g.box.disabled = !scope.length;
+      g.box.checked = n > 0 && n === scope.length;
+      g.box.indeterminate = n > 0 && n < scope.length;
+      g.box.setAttribute("aria-label", (g.box.checked ? "Untick all " : "Tick all ") + g.name + " settings");
+      g.count.textContent = n ? n + " ticked" : "";
     }
-  };
-  function place(tr, key, ctl) {
+  }
+  function place(e, focus) {
     const pending = $("settingsPending");
-    if (changes.has(key) && tr.parentNode !== pending) {
-      pending.append(tr);
-      tr.hidden = false;
+    const on = checked.has(e.key);
+    if (on && e.tr.parentNode !== pending) {
+      pending.append(e.tr);
+      e.tr.hidden = false;
       $("settingsRows").closest(".settings-scroll").scrollTo({ top: 0, behavior: "smooth" });
-    } else if (!changes.has(key) && tr.parentNode === pending) {
-      const after = items.slice(items.indexOf(tr) + 1).find(r => r.parentNode === $("settingsRows"));
-      $("settingsRows").insertBefore(tr, after || null);
+    } else if (!on && e.tr.parentNode === pending) {
+      const after = items.slice(items.indexOf(e.tr) + 1).find(r => r.parentNode === $("settingsRows"));
+      $("settingsRows").insertBefore(e.tr, after || null);
+      e.tr.hidden = !matches(e);
     } else return;
     const any = pending.querySelectorAll("tr:not(.section)").length > 0;
     if (any && pendingHead.parentNode !== pending) pending.prepend(pendingHead);
     if (!any) pendingHead.remove();
-    syncHeadings();
-    ctl.focus({ preventScroll: true });
+    if (focus) focus.focus({ preventScroll: true });
   }
   $("settingsRows").replaceChildren(...items);
+  refresh();
   $("settingsFilter").oninput = () => {
-    const q = $("settingsFilter").value.trim().toLowerCase();
-    for (const tr of rows) if (tr.parentNode === $("settingsRows")) tr.hidden = q && !tr.dataset.search.includes(q);
-    syncHeadings();
+    query = $("settingsFilter").value.trim().toLowerCase();
+    for (const e of entries) if (e.tr.parentNode === $("settingsRows")) e.tr.hidden = !matches(e);
+    refresh();
   };
   $("settingsFilter").focus();
   $("settingsCancel").onclick = () => d.close();
   $("settingsApply").onclick = () => {
-    for (const [key, [cmd, value, sfx]] of changes) {
-      const step = sfx ? [cmd, value, sfx] : [cmd, value];
-      insertStep(steps, step);
-    }
+    for (const e of entries.filter(x => checked.has(x.key))) insertStep(steps, e.sfx ? [e.cmd, e.value, e.sfx] : [e.cmd, e.value]);
     d.close();
     onDone();
   };

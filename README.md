@@ -200,9 +200,15 @@ number field. Drag the six-dot handle to reorder rows; with the handle focused,
 different one; remove the row and add the new setting instead.
 
 **Add settings…** lists every picture and signal setting this projector
-supports, filled in with its current values. Change the ones the preset should
-set. Changed rows move to a **To add** section at the top, where you can adjust
-them before adding. New rows are placed to suit the ordering rules below.
+supports, filled in with its current values. Tick the ones the preset should
+set: a ticked row is added at the value shown, so you can record a setting as
+it is now (for example a calibrated Red gain) without changing it. Changing a
+value ticks its row, and unticking keeps what you typed. The box on a group
+heading ticks or clears the whole group, such as all of Calibration; with a
+filter typed it acts only on the rows the filter shows. A setting the projector
+greys out right now starts blank and can be ticked once you enter a value.
+Ticked rows move to a **To add** section at the top, where you can adjust them
+before adding. New rows are placed to suit the ordering rules below.
 
 **Ordering warnings.** A **!** appears next to a row whose position is known to
 cause trouble:
