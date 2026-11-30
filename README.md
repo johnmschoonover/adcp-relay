@@ -533,6 +533,7 @@ preset cannot cut the relay off from the projector.
 | `pyproject.toml`, `uv.lock` | Dependencies and the exact versions tested. |
 | `tests/` | Tests against a fake projector (`fake_projector.py`, `hdrfake.py`). |
 | `.github/workflows/ci.yml` | Runs the tests on Python 3.12–3.14 for pushes to `main` and every pull request. |
+| `.github/dependabot.yml` | Weekly grouped update PRs for the Python dependencies and the pinned GitHub Actions. |
 
 ## Development
 
