@@ -138,6 +138,7 @@ STEP_KEYS = frozenset({"command", "value", "suffix"})
 
 type ActiveConfig = dict[str, object]
 ACTIVE_DEFAULT: ActiveConfig = {"enabled": False, "hdr_preset": "hdr", "sdr_preset": "sdr"}
+FRAMERATE_DEFAULT: dict[str, object] = {"enabled": False, "film": "true_cinema", "video": "smooth_low"}
 POWER_EVERY = 15.0
 DETECT_EVERY = 4.0
 MAX_BACKOFF = 120.0
@@ -145,6 +146,7 @@ SETTLE_READINGS = 2
 COOLDOWN = 20.0
 SWITCH_WAIT = 10.0
 _SIGNAL = re.compile(r"^\d+x\d+")
+_RATE = re.compile(r"/(\d+(?:\.\d+)?)([pi])", re.IGNORECASE)
 ORDER_NOTE = (
     "The order of steps may matter on this projector model: a later step can reset an earlier one, or a "
     "setting can stay greyed out until another one is set. The preset's step order may need changing."
@@ -707,14 +709,19 @@ def _preset_mode(steps: list[Step] | None) -> str | None:
 
 
 def _check_active(config: object) -> ActiveConfig:
-    """Settings as {enabled, hdr_preset, sdr_preset, inputs}; inputs may be left out.
+    """Settings as {enabled, hdr_preset, sdr_preset, inputs, framerate}; the last two may be left out.
 
     inputs maps an input to its own {hdr_preset, sdr_preset}, where null means the default
-    for that case. An input whose two fields are both null is dropped.
+    for that case. An input whose two fields are both null is dropped. framerate is
+    {enabled, film, video}, the Motionflow value for each class of frame rate.
     """
-    if not isinstance(config, dict) or not ACTIVE_DEFAULT.keys() <= config.keys() <= {*ACTIVE_DEFAULT, "inputs"}:
+    if (
+        not isinstance(config, dict)
+        or not ACTIVE_DEFAULT.keys() <= config.keys() <= {*ACTIVE_DEFAULT, "inputs", "framerate"}
+    ):
         raise ValueError(
-            'active settings: want {"enabled": ..., "hdr_preset": ..., "sdr_preset": ..., "inputs": {...}}'
+            'active settings: want {"enabled": ..., "hdr_preset": ..., "sdr_preset": ..., "inputs": {...},'
+            ' "framerate": {...}}'
         )
     if not isinstance(config["enabled"], bool):
         raise ValueError("active settings: enabled must be true or false")
@@ -738,8 +745,25 @@ def _check_active(config: object) -> ActiveConfig:
             )
         if any(pair.values()):
             checked[str(terminal)] = dict(pair)
+    framerate = config.get("framerate", FRAMERATE_DEFAULT)
+    if (
+        not isinstance(framerate, dict)
+        or framerate.keys() != FRAMERATE_DEFAULT.keys()
+        or not isinstance(framerate["enabled"], bool)
+        or not all(isinstance(framerate[k], str) and _IDENT.match(framerate[k]) for k in ("film", "video"))
+    ):
+        raise ValueError('active settings: framerate: want {"enabled": true|false, "film": ..., "video": ...}')
     return {"enabled": config["enabled"], "hdr_preset": config["hdr_preset"], "sdr_preset": config["sdr_preset"],
-            "inputs": checked}
+            "inputs": checked, "framerate": dict(framerate)}
+
+
+def _frame_rate(signal: str) -> tuple[str | None, str | None]:
+    """The rate in a `signal` reply such as 3840x2160/24p, and its class: film (23.976 or 24) or video."""
+    match = _RATE.search(signal)
+    if not match:
+        return None, None
+    rate = float(match.group(1))
+    return match.group(1) + match.group(2).lower(), "film" if 23 <= rate < 24.5 else "video"
 
 
 def _migrate_active(config: object, presets: Presets) -> object:
@@ -777,6 +801,14 @@ class Active:
         self._cooldown_until = 0.0
         self._mismatch = False
         self._input: str | None = None
+        self.rate: str | None = None
+        self.rate_class: str | None = None
+        self.rate_armed = False
+        self.rate_last_action: dict[str, object] | None = None
+        self.rate_last_skipped: dict[str, object] | None = None
+        self._rate_candidate: str | None = None
+        self._rate_seen = 0
+        self._rate_cooldown_until = 0.0
         self._task: asyncio.Task[None] | None = None
 
     def start(self) -> None:
@@ -790,8 +822,13 @@ class Active:
 
     def rearm(self) -> None:
         """Judge the next settled reading afresh, e.g. after a preset changed the picture mode."""
-        self.armed = True
+        self.armed = self.rate_armed = True
         self._candidate, self._seen = None, 0
+        self._rate_candidate, self._rate_seen = None, 0
+
+    @property
+    def framerate(self) -> dict[str, object]:
+        return self.config["framerate"]  # type: ignore[return-value]
 
     @property
     def inputs(self) -> dict[str, dict[str, str | None]]:
@@ -865,6 +902,11 @@ class Active:
             "warnings": warnings,
             "last_action": self.last_action,
             "last_skipped": self.last_skipped,
+            "rate": self.rate,
+            "rate_class": self.rate_class,
+            "motionflow": self.reading and self.reading["motionflow"],
+            "rate_last_action": self.rate_last_action,
+            "rate_last_skipped": self.rate_last_skipped,
         }
 
     async def update(self, config: ActiveConfig) -> None:
@@ -877,8 +919,10 @@ class Active:
                     raise web.HTTPInternalServerError(text=f"could not save: {err.strerror}") from None
             if config["enabled"] != self.config["enabled"]:
                 log.info("active management %s", "on" if config["enabled"] else "off")
+            if config["framerate"] != self.config["framerate"]:
+                log.info("frame-rate rules %s", config["framerate"])
             self.config = config
-        if config["enabled"]:
+        if config["enabled"] or self.framerate["enabled"]:
             self.rearm()
             self.wake.set()
 
@@ -928,6 +972,8 @@ class Active:
 
     def _settle_off(self) -> None:
         self.reading = None
+        self.rate = self.rate_class = None
+        self._rate_candidate, self._rate_seen = None, 0
         self._mismatch = False
         self._candidate, self._seen = "off", SETTLE_READINGS
         if self.state != "off":
@@ -945,7 +991,7 @@ class Active:
         projector = self.app[PROJECTOR]
         reading = {
             name: await _query(projector, name)
-            for name in ("signal", "input", "picture_mode", "gamma_correction", "color_space")
+            for name in ("signal", "input", "picture_mode", "gamma_correction", "color_space", "motionflow")
         }
         if self.preset_lock.locked() or runs != self.preset_runs:
             return  # a preset ran meanwhile; this reading may straddle its changes
@@ -964,6 +1010,10 @@ class Active:
             log.warning("active: color_space %s disagrees with gamma_correction %s; going by gamma",
                         reading["color_space"], reading["gamma_correction"])
         self._mismatch = mismatch
+        await self._judge_hdr(state, reading, terminal)
+        await self._judge_rate(reading, terminal)
+
+    async def _judge_hdr(self, state: str, reading: dict[str, str], terminal: str | None) -> None:
         if asyncio.get_running_loop().time() < self._cooldown_until:
             return
         if state != self._candidate:
@@ -977,6 +1027,57 @@ class Active:
             self.armed = False
             if self.config["enabled"]:
                 await self._switch(state, reading["picture_mode"], terminal)
+
+    async def _judge_rate(self, reading: dict[str, str], terminal: str | None) -> None:
+        self.rate, rate_class = _frame_rate(reading["signal"])
+        if asyncio.get_running_loop().time() < self._rate_cooldown_until:
+            return
+        if rate_class != self._rate_candidate:
+            self._rate_candidate, self._rate_seen = rate_class, 0
+        self._rate_seen += 1
+        if self._rate_seen < SETTLE_READINGS:
+            return
+        if rate_class != self.rate_class:
+            log.info("active: frame rate %s (%s, was %s)", self.rate, rate_class, self.rate_class)
+            self.rate_class = rate_class
+            self.rate_armed = True
+        if self.rate_armed and rate_class:
+            self.rate_armed = False
+            if self.framerate["enabled"]:
+                await self._set_motionflow(rate_class, reading["picture_mode"], reading["motionflow"], terminal)
+
+    async def _set_motionflow(self, rate_class: str, mode: str, motionflow: str, terminal: str | None) -> None:
+        """Apply the frame-rate rule: Motionflow only, and only in a picture mode active management manages."""
+        target = str(self.framerate[rate_class])
+        if mode not in self.pair_modes(self.pair(terminal)).values():
+            skip = f"{mode} is not one of the HDR detection presets' picture modes; left alone"
+        elif motionflow == "err_inactive":
+            skip = "Motionflow is greyed out in this picture mode"
+        elif motionflow.startswith("err_"):
+            skip = f"Motionflow could not be read ({motionflow})"
+        elif motionflow == target:
+            skip = f"Motionflow is already {target}"
+        else:
+            skip = None
+        if skip:
+            log.info("active: %s frame rate, picture mode %s: %s", rate_class, mode, skip)
+            self.rate_last_skipped = {"time": _now(), "class": rate_class, "rate": self.rate, "reason": skip}
+            return
+        loop = asyncio.get_running_loop()
+        async with self.preset_lock:
+            try:
+                await _apply_setting(self.app[PROJECTOR], loop.time() + SWITCH_WAIT, "motionflow", target, None)
+                error = None
+            except CommandError as err:
+                error = str(err)
+            finally:
+                self._rate_cooldown_until = loop.time() + COOLDOWN
+        self.rate_last_action = {"time": _now(), "class": rate_class, "rate": self.rate, "from": motionflow,
+                                 "to": target, "ok": error is None, "error": error}
+        log.info("active: %s frame rate %s: motionflow %s -> %s%s", rate_class, self.rate, motionflow, target,
+                 f" failed: {error}" if error else "")
+        if self.reading and not error:
+            self.reading["motionflow"] = target
 
     async def _switch(self, state: str, mode: str, terminal: str | None) -> None:
         pair = self.pair(terminal)
@@ -1013,6 +1114,11 @@ class Active:
                  run["summary"])
         if self.reading:
             self.reading["picture_mode"] = str(modes[state])
+            # The preset may have set Motionflow; the frame-rate rule has the last word.
+            self.reading["motionflow"] = await _query(self.app[PROJECTOR], "motionflow")
+            if self.framerate["enabled"] and self.rate_class:
+                self.rate_armed = False
+                await self._set_motionflow(self.rate_class, str(modes[state]), self.reading["motionflow"], terminal)
 
 
 ACTIVE: web.AppKey[Active] = web.AppKey("active", Active)
@@ -1038,6 +1144,11 @@ async def save_active(request: web.Request) -> web.Response:
     for terminal in inputs:
         if options and terminal not in options:
             raise web.HTTPBadRequest(text=f"this projector has no input {terminal!r}")
+    framerate: dict[str, str] = config["framerate"]  # type: ignore[assignment]
+    cap = request.app[CAPS].get("motionflow") or {}
+    for key in ("film", "video"):
+        if cap.get("options") and framerate[key] not in cap["options"]:  # type: ignore[operator]
+            raise web.HTTPBadRequest(text=f"{framerate[key]!r} is not a Motionflow option on this projector")
     await active.update(config)
     return web.json_response(active.snapshot())
 
