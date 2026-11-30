@@ -83,7 +83,7 @@ PROJECTOR_PASSWORD=                  # empty if ADCP authentication is off
 PROJECTOR_MAC=                       # optional, enables Wake-on-LAN
 RELAY_TOKEN=                         # openssl rand -hex 16
 RELAY_PORT=8080
-PRESETS_FILE=/var/lib/adcp-relay/presets.json   # active.json is kept next to it
+PRESETS_FILE=/var/lib/adcp-relay/presets.json   # active.json and last_preset.json are kept next to it
 UI_AUTO_LOGIN=192.168.1.0/24         # see "Signing in to the web page"
 LOG_LEVEL=INFO
 ```
@@ -128,7 +128,7 @@ WantedBy=multi-user.target
 
 `ProtectSystem=strict` makes the whole filesystem read-only to the service.
 `StateDirectory=` gives it one writable directory, `/var/lib/adcp-relay`, which
-is where the presets file and `active.json` live.
+is where the presets file, `active.json` and `last_preset.json` live.
 
 Seed the presets file and start the relay:
 
@@ -209,6 +209,11 @@ filter typed it acts only on the rows the filter shows. A setting the projector
 greys out right now starts blank and can be ticked once you enter a value.
 Ticked rows stay where they are and are highlighted, so the list never jumps
 while you work through it. New rows are placed to suit the ordering rules below.
+Because picture settings are stored per picture mode, the dialog warns when the
+last preset run was a different one, or when the projector is not in the
+picture mode this preset selects: the values shown may then belong to another
+preset. Rows already in the preset whose value differs from the projector's are
+shown in amber.
 
 **Ordering warnings.** A **!** appears next to a row whose position is known to
 cause trouble:
@@ -344,7 +349,7 @@ Every control route accepts GET or POST and needs the token.
 | `PUT /active` | Save `{"enabled": true, "hdr_preset": "hdr", "sdr_preset": "sdr"}`. Both presets must exist. |
 | `/active/<on\|off>` | Turn active management on or off, keeping the chosen presets. |
 | `/caps` | What this projector supports. The first call makes about 200 round trips. |
-| `/status` | Power state, input, and `hdr` (true, false, or null for off / no signal) from active management's last reading, which is updated even while it is off; never changes anything. |
+| `/status` | Power state, input, `hdr` (true, false, or null for off / no signal) from active management's last reading, which is updated even while it is off, and `last_preset` (name, time, and whether a request or active management ran it); never changes anything. |
 | `/healthz` | Relay liveness, no token needed; does not contact the projector. |
 
 `?wait=N` (up to 120 seconds) retries settings the projector refuses while it

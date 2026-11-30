@@ -84,6 +84,8 @@ PRESETS: web.AppKey[Presets] = web.AppKey("presets", dict)
 PRESETS_PATH: web.AppKey[str | None] = web.AppKey("presets_path", str)
 PRESETS_LOCK: web.AppKey[asyncio.Lock] = web.AppKey("presets_lock", asyncio.Lock)
 CAPS: web.AppKey[dict[str, dict[str, object]]] = web.AppKey("caps", dict)
+LAST_PRESET: web.AppKey[dict[str, object]] = web.AppKey("last_preset", dict)
+LAST_PRESET_PATH: web.AppKey[str | None] = web.AppKey("last_preset_path", str)
 
 UI_FILE = Path(__file__).with_name("ui.html")
 SESSION_COOKIE = "relay_session"
@@ -458,9 +460,22 @@ async def _run_preset(request: web.Request, verify: bool) -> web.Response:
             )
         finally:
             active.rearm()
+    await _record_preset(request.app, name, "request")
     if verify:
         return _json(200, preset=name, verified=True, **run)
     return _json(200 if run["ok"] else 502, preset=name, **run)
+
+
+async def _record_preset(app: web.Application, name: str, source: str) -> None:
+    """Remember the last preset run, so the page can tell which preset the projector is showing."""
+    last = app[LAST_PRESET]
+    last.clear()
+    last.update(name=name, time=_now(), source=source)
+    if path := app[LAST_PRESET_PATH]:
+        try:
+            await asyncio.to_thread(_write_json, path, last)
+        except OSError as err:
+            log.warning("saving the last preset to %s failed: %s", path, err)
 
 
 async def _run_steps(
@@ -569,6 +584,7 @@ async def list_presets(request: web.Request) -> web.Response:
         "ok": True,
         "presets": request.app[PRESETS],
         "editable": request.app[PRESETS_PATH] is not None,
+        "last_preset": request.app[LAST_PRESET] or None,
     })
 
 
@@ -921,6 +937,7 @@ class Active:
                 run = await _run_steps(self.app[PROJECTOR], name, self.app[PRESETS][name], loop.time() + SWITCH_WAIT)
             finally:
                 self._cooldown_until = loop.time() + COOLDOWN
+        await _record_preset(self.app, name, "active management")
         failed = [str(r["command"]) for r in run["steps"] if not r["ok"]]  # type: ignore[attr-defined]
         self.last_action = {"time": _now(), "state": state, "preset": name, "from": mode, "to": modes[state],
                             "reason": reason, "ok": run["ok"], "failed": failed, "summary": run["summary"],
@@ -1026,6 +1043,7 @@ async def status(request: web.Request) -> web.Response:
     body: dict[str, object] = {"ok": True, "power": str(power)}
     # From active management's last settled reading: true, false, or null for off / no signal.
     body["hdr"] = {"hdr": True, "sdr": False}.get(request.app[ACTIVE].state or "")
+    body["last_preset"] = request.app[LAST_PRESET] or None
     if power is PowerStatus.ON:
         try:
             body["input"] = await projector.get_input()
@@ -1077,6 +1095,8 @@ def build_app(
     auto_login: Networks = (),
     active: ActiveConfig | None = None,
     active_path: str | None = None,
+    last_preset: dict[str, object] | None = None,
+    last_preset_path: str | None = None,
 ) -> web.Application:
     if mac and not _MAC.match(mac):
         raise ValueError(f"invalid PROJECTOR_MAC: {mac!r}")
@@ -1095,6 +1115,8 @@ def build_app(
     app[PRESETS_PATH] = presets_path
     app[PRESETS_LOCK] = asyncio.Lock()
     app[CAPS] = {}
+    app[LAST_PRESET] = dict(last_preset or {})
+    app[LAST_PRESET_PATH] = last_preset_path
     config = _migrate_active(active if active is not None else ACTIVE_DEFAULT, app[PRESETS])
     app[ACTIVE] = Active(app, _check_active(config), active_path)
     routes: list[tuple[str, Callable[[web.Request], Awaitable[web.Response]]]] = [
@@ -1142,11 +1164,11 @@ def _load_presets(path: str | None) -> Presets | None:
     return loaded
 
 
-def _load_active(path: str | None) -> ActiveConfig | None:
+def _load_json(path: str | None) -> dict[str, object] | None:
     if not path or not os.path.exists(path):
         return None
     with open(path, encoding="utf-8") as fh:
-        loaded: ActiveConfig = json.load(fh)
+        loaded: dict[str, object] = json.load(fh)
     return loaded
 
 
@@ -1156,6 +1178,7 @@ def main() -> None:
     active_file = os.environ.get("ACTIVE_FILE") or (
         str(Path(presets_file).with_name("active.json")) if presets_file else None
     )
+    last_file = str(Path(presets_file).with_name("last_preset.json")) if presets_file else None
     app = build_app(
         os.environ["PROJECTOR_HOST"],
         os.environ.get("PROJECTOR_PASSWORD", "Projector"),
@@ -1164,8 +1187,10 @@ def main() -> None:
         presets=_load_presets(presets_file),
         presets_path=presets_file,
         auto_login=parse_auto_login(os.environ.get("UI_AUTO_LOGIN")),
-        active=_load_active(active_file),
+        active=_load_json(active_file),
         active_path=active_file,
+        last_preset=_load_json(last_file),
+        last_preset_path=last_file,
     )
     web.run_app(
         app,

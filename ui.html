@@ -76,8 +76,7 @@ tr.section th { text-align: left; font-size: 12px; font-weight: 600; letter-spac
 .steps td.setting { font-weight: 500; }
 #settingsRows td.now { color: var(--muted); font-size: 13px; white-space: nowrap; }
 #settingsRows tr.differs td.now { color: var(--warn); }
-.modewarn { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin: 4px 0 10px; }
-.modewarn button { font-size: 13px; }
+.modewarn { margin: 4px 0 10px; }
 button.grip { border: 0; background: none; padding: 6px 4px; cursor: grab; touch-action: none; color: var(--muted);
   display: inline-flex; border-radius: 5px; }
 button.grip:hover, button.grip:focus-visible { color: var(--ink); background: var(--bg); }
@@ -607,39 +606,33 @@ async function openSettings(name, onDone) {
   updateCount();
   d.showModal();
 
-  let live = {}, unread = 0;
+  let live = {}, unread = 0, last = null;
   try {
-    const r = await api("/values?names=" + encodeURIComponent(keys.map(([c, s]) => stepKey(c, s)).join(",")));
+    const [r, p] = await Promise.all([
+      api("/values?names=" + encodeURIComponent(keys.map(([c, s]) => stepKey(c, s)).join(","))),
+      api("/presets"),
+    ]);
     live = r.values;
+    last = p.last_preset;
     unread = Object.values(live).filter(v => v === null).length;
   } catch (e) { $("settingsNote").textContent = "Could not read current values: " + e.message; }
   if (!d.open) return;
   const parts = ["Tick the settings this preset should set, at the value shown. Changing a value ticks it."];
   if (unread) parts.push(unread + " settings are greyed out on the projector right now (standby or no signal), so they start blank and can be ticked once you enter a value.");
   $("settingsNote").textContent = parts.join(" ");
-  // Picture settings are stored per picture mode, so values read in another mode are the wrong ones to record.
-  const presetMode = inPreset.get("picture_mode"), liveMode = live.picture_mode;
-  if (presetMode && liveMode && presetMode !== String(liveMode)) {
-    const fix = el("button", { type: "button", textContent: "Switch to " + modeLabel(presetMode) + " and re-read" });
-    fix.onclick = async () => {
-      fix.disabled = true;
-      fix.textContent = "Switching…";
-      try {
-        await api("/picmode/" + encodeURIComponent(presetMode));
-        await new Promise(r => setTimeout(r, 1500));
-        d.close();
-        openSettings(name, onDone);
-      } catch (e) {
-        fix.disabled = false;
-        fix.textContent = "Switch to " + modeLabel(presetMode) + " and re-read";
-        $("settingsNote").textContent = "Could not switch picture mode: " + e.message;
-      }
-    };
-    $("settingsWarn").replaceChildren(
-      el("span", { textContent: "This preset selects " + modeLabel(presetMode) + ", but the projector is in " +
-        modeLabel(String(liveMode)) + ". Picture settings are stored per picture mode, so the values shown are " +
-        modeLabel(String(liveMode)) + "'s, not this preset's. " }),
-      fix);
+  // Picture settings are stored per picture mode, so values read while another preset is active may be the wrong ones.
+  const presetMode = inPreset.get("picture_mode"), liveMode = live.picture_mode == null ? null : String(live.picture_mode);
+  const warns = [];
+  if (last && last.name !== name) {
+    warns.push("The last preset run was " + last.name + (last.source === "active management" ? " (by Active management)" : "") +
+      ", so you may be editing a preset that isn't active.");
+  }
+  if (presetMode && liveMode && presetMode !== liveMode) {
+    warns.push("The projector is in " + modeLabel(liveMode) + ", but " + name + " selects " + modeLabel(presetMode) + ".");
+  }
+  if (warns.length) {
+    warns.push("Picture settings are stored per picture mode, so the values shown may belong to another preset.");
+    $("settingsWarn").textContent = warns.join(" ");
     $("settingsWarn").hidden = false;
   }
 
