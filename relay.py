@@ -856,6 +856,8 @@ class Active:
             log.warning("active: %s: picture mode %s -> %s failed: %s", reason, mode, target, error)
         else:
             log.info("active: %s: picture mode %s -> %s", reason, mode, target)
+            if self.reading:
+                self.reading["picture_mode"] = target
 
 
 ACTIVE: web.AppKey[Active] = web.AppKey("active", Active)
