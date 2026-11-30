@@ -1,0 +1,21 @@
+version: 2
+updates:
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    # One PR for all action-version bumps instead of one per action.
+    groups:
+      actions:
+        patterns: ["*"]
+
+  - package-ecosystem: "uv"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    # One PR for all dependency bumps: separate PRs each rewrite uv.lock, so
+    # merging one would conflict the rest. Merging updates the lock file only;
+    # the relay host keeps its own pinned versions until redeployed.
+    groups:
+      dependencies:
+        patterns: ["*"]
