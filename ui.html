@@ -49,6 +49,7 @@ button.copy svg { width: 16px; height: 16px; }
 .check { font-size: 13px; white-space: nowrap; }
 .check.ok { color: var(--ok); } .check.bad { color: var(--bad); } .check.muted { color: var(--muted); }
 .checks { font-size: 13px; margin: 4px 0 0; padding-left: 18px; color: var(--bad); }
+.checks li.note { list-style: none; margin: 6px 0 0 -18px; color: var(--ink); }
 dialog { border: 1px solid var(--line); border-radius: 12px; background: var(--card); color: var(--ink);
   width: min(720px, calc(100vw - 32px)); padding: 16px; }
 #confirm { width: min(440px, calc(100vw - 32px)); }
@@ -813,6 +814,15 @@ async function copyText(input, button) {
   setTimeout(() => { setIcon(button, "copy"); button.classList.remove("done"); button.title = "Copy URL"; }, 1500);
 }
 
+// How a preset run treated each step: [check-column text, style].
+const STEP_ACTIONS = { set: ["set", "muted"], unchanged: ["unchanged", "muted"], "re-sent": ["re-sent", "muted"], refused: ["✗ refused", "bad"] };
+const settingName = (cmd, sfx) => label(cmd) + (sfx ? " · " + (SUFFIXES[sfx] || sfx) : "");
+// Settings still wrong after the relay's one re-send, and the note on step order.
+const stuckItems = r => [
+  ...r.warnings.map(w => el("li", { textContent: settingName(w.command, w.suffix) + ": expected " + w.expected + ", the projector reports " + w.actual + "." })),
+  ...(r.note ? [el("li", { className: "note", textContent: r.note })] : []),
+];
+
 function renderCurrent() {
   const box = $("presets");
   box.replaceChildren(current && drafts[current] ? renderPreset(current) : "");
@@ -957,11 +967,21 @@ function renderPreset(name) {
   applyBtn.onclick = async () => {
     applyBtn.disabled = true;
     say2(msg, "Applying (waits up to 20 s for the projector)…");
+    checkSlots.forEach(c => c.replaceChildren());
+    checkList.replaceChildren();
     try {
       const r = await api("/preset/" + encodeURIComponent(name) + "?wait=20", { method: "POST" });
-      const failed = (r.steps || []).filter(s => !s.ok);
-      if (failed.length) say2(msg, "Some settings were refused: " + failed.map(s => label(s.command) + " (" + s.error + ")").join("; "), "warn");
-      else say2(msg, "Applied.", "ok");
+      r.steps.forEach((s, i) => {
+        const [text, kind] = STEP_ACTIONS[s.action];
+        if (checkSlots[i]) checkSlots[i].replaceChildren(el("span", { className: "check " + kind, textContent: text }));
+      });
+      checkList.replaceChildren(...stuckItems(r));
+      const refused = r.steps.filter(s => !s.ok && !r.warnings.some(w => w.command === s.command && w.suffix === s.suffix));
+      if (r.warnings.length) say2(msg, "Applied (" + r.summary + "), but " + r.warnings.length + " setting" +
+        (r.warnings.length > 1 ? "s" : "") + " did not stick:", "bad");
+      else if (refused.length) say2(msg, "Applied (" + r.summary + "). Refused: " +
+        refused.map(s => label(s.command) + " (" + s.error + ")").join("; "), "warn");
+      else say2(msg, "Applied: " + r.summary + ".", "ok");
     } catch (e) { say2(msg, e.message, "bad"); }
     updateDirty();
   };
@@ -976,8 +996,12 @@ function renderPreset(name) {
       r.steps.forEach((s, i) => {
         const where = "Step " + (i + 1) + " " + label(s.command) + ": ";
         let text, kind;
-        if (!s.ok) { text = "✗ refused"; kind = "bad"; problems.push(where + "the projector refused " + s.value + " (" + s.error + ")."); }
-        else if (!s.now.confirmed) {
+        if (!s.ok && s.action === "re-sent") {
+          text = "✗ did not stick"; kind = "bad";
+          problems.push(where + "sent " + s.value + " and once more after the last step, but the projector " +
+            (s.final.error ? "can't report it (" + s.final.error + ")." : "reports " + s.final.value + "."));
+        } else if (!s.ok) { text = "✗ refused"; kind = "bad"; problems.push(where + "the projector refused " + s.value + " (" + s.error + ")."); }
+        else if (s.now && !s.now.confirmed) {
           text = "✗ not set"; kind = "bad";
           problems.push(where + "sent " + s.value + ", but right after setting it the projector " +
             (s.now.error ? "could not report it: " + s.now.error : "reports " + s.now.value) + ".");
@@ -987,12 +1011,13 @@ function renderPreset(name) {
           problems.push(where + "was " + s.value + " when set, but after the last step " +
             (s.final.error ? "the projector can no longer report it (" + s.final.error + "); a later step probably disabled it."
               : "the projector reports " + s.final.value + "; a later step changed it."));
-        } else { text = "✓ confirmed"; kind = "ok"; }
+        } else { text = s.action === "set" ? "✓ confirmed" : STEP_ACTIONS[s.action][0] + ", confirmed"; kind = "ok"; }
         if (checkSlots[i]) checkSlots[i].replaceChildren(el("span", { className: "check " + kind, textContent: text }));
       });
-      checkList.replaceChildren(...problems.map(p => el("li", { textContent: p })));
-      if (problems.length) say2(msg, problems.length + " setting" + (problems.length > 1 ? "s" : "") + " did not stick:", "bad");
-      else say2(msg, "All " + r.steps.length + " settings confirmed by the projector.", "ok");
+      checkList.replaceChildren(...problems.map(p => el("li", { textContent: p })),
+        ...(r.note ? [el("li", { className: "note", textContent: r.note })] : []));
+      if (problems.length) say2(msg, problems.length + " setting" + (problems.length > 1 ? "s" : "") + " did not stick (" + r.summary + "):", "bad");
+      else say2(msg, "All " + r.steps.length + " settings confirmed by the projector (" + r.summary + ").", "ok");
     } catch (e) { say2(msg, e.message, "bad"); }
     updateDirty();
   };
@@ -1097,8 +1122,9 @@ function showActive(a) {
   const act = a.last_action;
   $("activeLast").textContent = !act ? "No automatic switch yet."
     : "Last automatic switch: " + when(act.time) + ", " + (act.state === "hdr" ? "HDR" : "SDR") + " picture: ran " +
-      act.preset + " (" + modeLabel(act.from) + " → " + modeLabel(act.to) + ")" +
-      (act.ok ? "" : "; the projector refused " + act.failed.map(label).join(", "));
+      act.preset + " (" + modeLabel(act.from) + " → " + modeLabel(act.to) + "): " + act.summary +
+      (act.warnings.length ? "; did not stick: " + act.warnings.map(w => settingName(w.command, w.suffix) +
+        " (expected " + w.expected + ", reports " + w.actual + ")").join(", ") : "");
   const skip = a.last_skipped;
   $("activeSkipped").hidden = !skip || (act && act.time > skip.time);
   if (skip) $("activeSkipped").textContent = "Last left alone: " + when(skip.time) + ", " + (skip.state === "hdr" ? "HDR" : "SDR") +

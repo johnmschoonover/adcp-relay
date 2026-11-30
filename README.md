@@ -221,10 +221,35 @@ cause trouble:
 - the same setting twice (the earlier one is overridden). Input lag reduction
   **off** followed later by **on** is not flagged: see the presets file below.
 
-**Apply now** sends the preset to the projector. **Validate** applies it and
-reads every setting back twice: right after setting it, and again after the last
-step. That catches values the projector silently ignored and values a later step
-undid.
+**Apply now** sends the preset to the projector. **Validate** applies it the same
+way and also reads each setting back right after setting it. Either way the
+result shows how each step went (set, unchanged or re-sent) and a summary such
+as "3 set, 5 unchanged, 1 re-sent". Any setting that still did not stick is
+listed with the value expected and the value the projector reports, together
+with a note that the step order may need changing.
+
+### How a preset runs
+
+The remote, the web page and active management all run presets the same way:
+
+1. **Only changes are sent.** Right before each step the relay reads that
+   setting, and skips the step if the projector already has the value. Each read
+   happens just before its own step, not all at the start, because earlier steps
+   change what later ones find: a new picture mode brings its own stored
+   settings, and the `game` preset turns Input lag reduction off and later on
+   again. A setting that cannot be read (greyed out, or any error) is always
+   sent.
+2. **Every run is checked.** After the last step the relay reads every setting
+   in the preset back and compares it with the value the preset sets last for
+   it (so `game` expects Input lag reduction on).
+3. **One retry.** Settings that differ are sent once more, in preset order, and
+   everything is read again. Whatever still differs is logged as a warning and
+   reported. That usually means the order of steps matters on this projector:
+   a later step resets an earlier one, or a setting stays greyed out until
+   another one is set. Reordering the preset's steps fixes it.
+
+`?force=1` on `/preset/<name>` sends every step without reading first. The check
+and the retry still run.
 
 **Save** writes the preset to `PRESETS_FILE` and keeps the previous version as
 `presets.json.bak`. **Delete** asks for confirmation, because remote buttons that
@@ -308,8 +333,8 @@ Every control route accepts GET or POST and needs the token.
 | Route | Does |
 |---|---|
 | `/power/on`, `/power/off` | Power. Power-on sends Wake-on-LAN first when `PROJECTOR_MAC` is set. |
-| `/preset/<name>[?wait=N]` | Apply a preset. Returns 200 if every step landed, 502 with per-step results otherwise. |
-| `/preset/<name>/verify[?wait=N]` | Apply and read every setting back. Always 200, with per-step results. |
+| `/preset/<name>[?wait=N&force=1]` | Apply a preset, skipping settings that already hold their value unless `force=1` ([how a preset runs](#how-a-preset-runs)). Each step's `action` is `set`, `unchanged`, `re-sent` or `refused`, and `summary` counts them. `warnings` lists settings that did not stick after the retry, with `expected` and `actual` values, and `note` explains the likely cause. Returns 200 if every setting ends up as the preset says, 502 otherwise. |
+| `/preset/<name>/verify[?wait=N&force=1]` | The same run, plus a read right after each step is set (`now`). Each step's `final` is the check after the retry, or `overridden` for a step a later one replaces. Always 200. |
 | `/input/<terminal>`, `/picmode/<mode>`, `/blank/<on\|off>`, `/key/<code>` | Single actions. |
 | `/set/<command>/<value>[?suffix=&wait=]` | Set any ADCP setting, typed by pyadcp's command table. |
 | `/get/<command>[?suffix=]` | Read any ADCP setting. |
@@ -405,8 +430,12 @@ preset cannot cut the relay off from the projector.
   There is no rename; use Copy to new and then delete the old one.
 - **Last save wins.** Two browsers editing the same preset overwrite each other.
   Only one previous version is kept (`.bak`), and there is no undo.
-- **Validate can report false failures** if a projector applies a setting a
-  moment after acknowledging it. Run it again before trusting a single failure.
+- **The check after a run can report false failures** if a projector applies a
+  setting a moment after acknowledging it. The one retry absorbs most of these;
+  run the preset again before trusting a single warning.
+- **Skipping unchanged steps trusts the projector's reading.** If a reading is
+  stale or wrong, a step can be skipped that should have been sent. Use
+  `?force=1` to send everything.
 - **Validate and Apply change the projector immediately.** There is no
   dry run against the real unit.
 - **The copy button falls back to the browser's legacy copy command** on plain
