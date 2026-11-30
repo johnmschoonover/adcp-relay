@@ -265,8 +265,12 @@ edits, in which case it shows an **Updated — reload** button instead.
 
 ### Active management
 
-The **Active management** tab, next to **Presets**, sets up HDR/SDR switching.
-The relay does the work in the background, so the page can be closed.
+The **Active management** tab, next to **Presets**, holds two features the relay
+runs on its own in the background, so the page can be closed: **HDR detection**
+and **Frame-rate rules**. Each is a collapsible section with its own switch, and
+both are off by default.
+
+#### HDR detection
 
 - **The switch** turns it on or off. It is off by default. The remote URLs
   `/active/on` and `/active/off` do the same.
@@ -301,13 +305,12 @@ How it decides:
 - It acts only when the picture *changes* to HDR or SDR: on power-on, after a
   source or signal change, after an input change, when you turn it on, and after
   a preset run from the remote or the page. It reads the current input with each
-  check and uses the pair in effect for that input. It then runs the chosen preset, exactly as `/preset/<name>`
-  would. No signal, or an answer that fits neither case, never causes a switch,
+  check and uses the pair in effect for that input. It then runs the chosen
+  preset, exactly as `/preset/<name>` would. No signal, or an answer that fits neither case, never causes a switch,
   so ending a title or changing sources does not make it flip.
 - It only takes over from the picture mode of one of the two presets in effect
-  for the current input. Any other
-  mode, such as Game from the `game` preset or a mode picked by hand, is left
-  alone. If the projector is already in the target preset's picture mode, it
+  for the current input. Any other mode, such as Game from the `game` preset or
+  a mode picked by hand, is left alone. If the projector is already in the target preset's picture mode, it
   does nothing.
 - It waits while a preset is running and reads the picture afresh afterwards.
   After running a preset itself it pauses for 20 seconds, and that run does not
@@ -322,6 +325,33 @@ Settings saved before active management chose presets (`hdr_mode` and
 `sdr_mode`) are still read: each mode becomes the preset that selects it, if
 exactly one does, otherwise `hdr` or `sdr`. The relay logs this and rewrites
 the file in the new format the next time the settings are saved.
+
+#### Frame-rate rules
+
+Film-rate pictures (23.976 or 24 frames a second) and video-rate pictures (25,
+30, 50, 60 or 120, progressive or interlaced) each get their own **Motionflow**
+setting, chosen from the projector's options. The defaults are **True Cinema**
+for film and **Smooth Low** for video.
+
+- The rate comes from the projector's `signal` reply, such as
+  `3840x2160/24p`. A reply without a readable rate means no action.
+- It acts only when the rate *changes class*, after two identical readings in
+  a row, and then pauses for 20 seconds like HDR detection does. It sets
+  Motionflow and nothing else.
+- It acts only in a picture mode of the HDR detection presets in effect for the
+  current input, even while HDR detection itself is off. Game or a mode picked
+  by hand is left alone.
+- It skips when Motionflow is greyed out in the current picture mode, or
+  already has the chosen value.
+- Presets can set Motionflow too, so the rule is checked again after any preset
+  run, HDR switch or input change. After HDR detection runs a preset, the rule
+  is applied straight after it and has the last word on Motionflow.
+
+The rule can only tell film from video if the source sends film at its own
+rate. Many players and streaming boxes output everything at 60 Hz by default,
+and then every signal looks like video. Set the source to follow the content's
+frame rate, for example **Match content frame rate** on an NVIDIA Shield, or
+**24p Output** set to **Auto** on a Panasonic UB820.
 
 ### Signing in to the web page
 
@@ -357,8 +387,8 @@ Every control route accepts GET or POST and needs the token.
 | `/get/<command>[?suffix=]` | Read any ADCP setting. |
 | `/values?names=a,b:suffix` | Read several picture settings at once (null when greyed out). |
 | `/presets` | List presets. `PUT` / `DELETE /presets/<name>` save or remove one; a GET can never change them. Presets run one at a time; a second request waits for the first. |
-| `/active` | Active management: settings including `inputs`, detected state (`off`, `no_signal`, `sdr`, `hdr`), current picture mode and `input`, each chosen preset's picture mode, the pair in effect for the current input (`effective`), the raw readings, warnings, and the last automatic switch and the last time it left the mode alone. |
-| `PUT /active` | Save `{"enabled": true, "hdr_preset": "hdr", "sdr_preset": "sdr", "inputs": {"hdmi2": {"hdr_preset": "uhd", "sdr_preset": null}}}`. `inputs` is optional; `null` means the default for that case. Every named preset must exist, and once the projector's options have been read, every input too. |
+| `/active` | Active management: settings including `inputs`, detected state (`off`, `no_signal`, `sdr`, `hdr`), current picture mode and `input`, each chosen preset's picture mode, the pair in effect for the current input (`effective`), the raw readings, warnings, and the last automatic switch and the last time it left the mode alone. For frame-rate rules: `rate`, `rate_class` (`film`, `video` or null), `motionflow`, `rate_last_action` and `rate_last_skipped`. |
+| `PUT /active` | Save `{"enabled": true, "hdr_preset": "hdr", "sdr_preset": "sdr", "inputs": {"hdmi2": {"hdr_preset": "uhd", "sdr_preset": null}}}`. `inputs` is optional; `null` means the default for that case. `framerate` (`{"enabled": false, "film": "true_cinema", "video": "smooth_low"}` when left out) is also optional. Every named preset must exist, and once the projector's options have been read, every input and Motionflow value too. |
 | `/active/<on\|off>` | Turn active management on or off, keeping the chosen presets. |
 | `/caps` | What this projector supports. The first call makes about 200 round trips. |
 | `/status` | Power state, input, `hdr` (true, false, or null for off / no signal) from active management's last reading, which is updated even while it is off, and `last_preset` (name, time, and whether a request or active management ran it); never changes anything. |
