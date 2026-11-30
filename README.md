@@ -7,8 +7,8 @@ The relay is a single Python process. It takes HTTP GET or POST requests, the
 kind a universal-remote hub, home-automation system or `curl` can send, and
 turns them into Sony ADCP commands using
 [pyadcp](https://github.com/johnmschoonover/sony-adcp). Optionally it also
-watches the projector itself and switches picture mode between HDR and SDR
-pictures ([Active management](#active-management)).
+watches the projector itself and runs one preset for HDR pictures and another
+for SDR ([Active management](#active-management)).
 
 ```
 remote / hub ────── HTTP GET + X-Token ──▶ relay.py :8080 ── ADCP (TCP 53595) ──▶ Sony projector
@@ -22,15 +22,15 @@ browser ── /ui (preset editor) ───────────────
   toggle that can get out of sync.
 - **Picture presets per source.** Switching to a game console can put the
   projector in Game mode with Input lag reduction on and Motionflow off.
-  Switching to a Blu-ray player can put it back in Reference or Cinema Film 1.
+  Switching back to a film source can put it back in Cinema Film 1.
   A preset is an ordered list of settings, and the relay applies them in order.
 - **Editing presets without touching the remote.** The remote only stores a URL
   such as `/preset/game`. What that preset does lives on the relay and can be
   changed from the web page at any time.
-- **A picture mode for HDR and one for SDR.** With active management on, the
-  relay notices when the projector starts or stops processing an HDR picture
-  and switches between two picture modes you choose, for example Cinema Film 1
-  for HDR and Cinema Film 2 for SDR.
+- **A preset for HDR and one for SDR.** With active management on, the relay
+  notices when the projector starts or stops processing an HDR picture and runs
+  the preset you chose for it. A default install switches between the built-in
+  `hdr` (Cinema Film 1) and `sdr` (Cinema Film 2) presets once you turn it on.
 
 It is built for one home theater on a trusted LAN. It is not a multi-user
 service, and it is not hardened for exposure to the internet.
@@ -157,7 +157,7 @@ curl -s -H "X-Token: $RELAY_TOKEN" localhost:8080/caps | head   # what this mode
 | `PROJECTOR_MAC` | unset | Sends a Wake-on-LAN packet before power-on. |
 | `RELAY_TOKEN` | unset | Shared secret. Every request needs it as an `X-Token` header or `?token=`, except `/healthz` and the web page's sign-in routes. Unset means no authentication at all. |
 | `RELAY_PORT` / `RELAY_BIND` | `8080` / `0.0.0.0` | Listen address. |
-| `PRESETS_FILE` | unset | JSON file of presets. Without it the built-in `game`, `movie` and `sports` presets are used, and edits from the web page cannot be saved. |
+| `PRESETS_FILE` | unset | JSON file of presets. Without it the built-in `hdr`, `sdr` and `game` presets are used, and edits from the web page cannot be saved. |
 | `ACTIVE_FILE` | `active.json` next to `PRESETS_FILE` | Active management settings. With neither variable set they are kept in memory and reset to off when the relay restarts. |
 | `UI_AUTO_LOGIN` | `open` | Which browsers are signed in to the web page without the token: `open` (any address, logged as a warning), `off`, or comma-separated networks such as `192.168.1.0/24`. |
 | `LOG_LEVEL` | `INFO` | Python logging level. The access log records paths only, never `?token=`. |
@@ -171,8 +171,9 @@ a header named `X-Token` set to your `RELAY_TOKEN`:
 |---|---|
 | Power On | `http://<relay>:8080/power/on` |
 | Power Off | `http://<relay>:8080/power/off` |
+| Film (HDR) | `http://<relay>:8080/preset/hdr?wait=20` |
+| Film (SDR) | `http://<relay>:8080/preset/sdr?wait=20` |
 | Game Mode | `http://<relay>:8080/preset/game?wait=20` |
-| Movie Mode | `http://<relay>:8080/preset/movie?wait=20` |
 | HDR/SDR switching on | `http://<relay>:8080/active/on` |
 | HDR/SDR switching off | `http://<relay>:8080/active/off` |
 
@@ -235,10 +236,10 @@ The relay does the work in the background, so the page can be closed.
   `/active/on` and `/active/off` do the same.
 - **HDR detected** shows Yes, No, No signal or Projector off. The **?** explains
   what is checked.
-- **When HDR is detected** and **When HDR is not detected** pick a picture mode
-  each from the projector's own list. The defaults are Cinema Film 1 for HDR and
-  Cinema Film 2 for SDR.
-- **Save** stores the switch and both modes.
+- **When HDR is detected** and **When HDR is not detected** pick a preset each,
+  shown with the picture mode it selects, such as `hdr (Cinema Film 1)`. The
+  defaults are the built-in `hdr` and `sdr` presets.
+- **Save** stores the switch and both presets.
 
 How it decides:
 
@@ -255,19 +256,24 @@ How it decides:
   readings in a row, so a switch happens about 8 to 12 seconds after the
   picture changes.
 - It acts only when the picture *changes* to HDR or SDR: on power-on, after a
-  source or signal change, when you turn it on, and after any preset run. It
-  then sets **Picture mode** and nothing else. No signal, or an answer that
-  fits neither case, never causes a switch, so ending a title or changing
-  sources does not make it flip.
-- It only switches away from one of the two chosen modes. Any other mode, such
-  as Game from a preset or a mode picked by hand, is left alone.
+  source or signal change, when you turn it on, and after a preset run from the
+  remote or the page. It then runs the chosen preset, exactly as `/preset/<name>`
+  would. No signal, or an answer that fits neither case, never causes a switch,
+  so ending a title or changing sources does not make it flip.
+- It only takes over from the picture mode of one of the two presets. Any other
+  mode, such as Game from the `game` preset or a mode picked by hand, is left
+  alone. If the projector is already in the target preset's picture mode, it
+  does nothing.
 - It waits while a preset is running and reads the picture afresh afterwards.
-  After its own switch it pauses for 20 seconds.
+  After running a preset itself it pauses for 20 seconds, and that run does not
+  count as a change.
+- It does nothing, and the page warns, when a chosen preset no longer exists,
+  sets no picture mode, or both presets select the same one.
 
-Presets still set everything else. Because most picture settings are stored per
-picture mode, a preset that selects Cinema Film 1 and then adjusts it is
-adjusting the HDR mode. If SDR is playing, the relay then switches to Cinema
-Film 2 with that mode's own stored settings.
+Settings saved before active management chose presets (`hdr_mode` and
+`sdr_mode`) are still read: each mode becomes the preset that selects it, if
+exactly one does, otherwise `hdr` or `sdr`. The relay logs this and rewrites
+the file in the new format the next time the settings are saved.
 
 ### Signing in to the web page
 
@@ -303,9 +309,9 @@ Every control route accepts GET or POST and needs the token.
 | `/get/<command>[?suffix=]` | Read any ADCP setting. |
 | `/values?names=a,b:suffix` | Read several picture settings at once (null when greyed out). |
 | `/presets` | List presets. `PUT` / `DELETE /presets/<name>` save or remove one; a GET can never change them. Presets run one at a time; a second request waits for the first. |
-| `/active` | Active management: settings, detected state (`off`, `no_signal`, `sdr`, `hdr`), current picture mode, the raw readings, warnings, and the last automatic switch and the last time it left the mode alone. |
-| `PUT /active` | Save `{"enabled": true, "hdr_mode": "cinema_film1", "sdr_mode": "cinema_film2"}`. |
-| `/active/<on\|off>` | Turn active management on or off, keeping the chosen modes. |
+| `/active` | Active management: settings, detected state (`off`, `no_signal`, `sdr`, `hdr`), current picture mode, each chosen preset's picture mode, the raw readings, warnings, and the last automatic switch and the last time it left the mode alone. |
+| `PUT /active` | Save `{"enabled": true, "hdr_preset": "hdr", "sdr_preset": "sdr"}`. Both presets must exist. |
+| `/active/<on\|off>` | Turn active management on or off, keeping the chosen presets. |
 | `/caps` | What this projector supports. The first call makes about 200 round trips. |
 | `/status` | Power state, input, and `hdr` (true, false, or null for off / no signal) from active management's last reading, which is updated even while it is off; never changes anything. |
 | `/healthz` | Relay liveness, no token needed; does not contact the projector. |
@@ -317,20 +323,32 @@ starts up or has no signal.
 
 ```json
 {
+  "hdr": [
+    {"command": "picture_mode", "value": "cinema_film1"},
+    {"command": "input_lag_red", "value": "off"},
+    {"command": "hdr", "value": "auto"}
+  ],
+  "sdr": [
+    {"command": "picture_mode", "value": "cinema_film2"},
+    {"command": "input_lag_red", "value": "off"},
+    {"command": "hdr", "value": "auto"}
+  ],
   "game": [
     {"command": "picture_mode", "value": "game"},
     {"command": "input_lag_red", "value": "off"},
     {"command": "motionflow", "value": "off"},
     {"command": "real_cre", "value": "off"},
-    {"command": "col_corr_hue", "value": "5", "suffix": "r"},
+    {"command": "nr", "value": "off"},
+    {"command": "mnr", "value": "off"},
+    {"command": "hdr", "value": "auto"},
     {"command": "input_lag_red", "value": "on"}
-  ],
-  "movie": [
-    {"command": "picture_mode", "value": "reference"},
-    {"command": "input_lag_red", "value": "off"}
   ]
 }
 ```
+
+These are the built-in presets and the example `presets.json`. A setting with
+variants carries a suffix, for example
+`{"command": "col_corr_hue", "value": "5", "suffix": "r"}`.
 
 Each preset is an ordered list of steps, applied top to bottom. A step has a
 `command` and a `value`, using pyadcp's command names, plus a `suffix` for
@@ -424,7 +442,7 @@ preset cannot cut the relay off from the projector.
 |---|---|
 | `relay.py` | The relay: HTTP routes, presets, active management, web-page sign-in. |
 | `ui.html` | The web page, served at `/ui`. |
-| `presets.json` | Example presets (`game`, `movie`, `sports`). |
+| `presets.json` | Example presets (`hdr`, `sdr`, `game`), the same as the built-in ones. |
 
 ## Not affiliated
 
