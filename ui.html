@@ -151,6 +151,7 @@ dialog::backdrop { background: rgb(0 0 0 / .45); }
 .switch input:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .switch input:disabled { opacity: .5; cursor: default; }
 @media (prefers-reduced-motion: reduce) { .switch input, .switch input::after { transition: none; } }
+#activeView > p:first-child { margin-top: 0; }
 .feature { border: 1px solid var(--line); border-radius: 8px; margin-top: 12px; padding: 0 12px; }
 .feature[open] { padding-bottom: 12px; }
 .feature summary { display: flex; align-items: center; gap: 10px; padding: 10px 0; cursor: pointer; list-style: none; }
@@ -241,9 +242,8 @@ button.info { padding: 0 7px; min-width: 0; font-size: 12px; font-weight: 700; l
   </div>
 
   <section class="card" id="activeView" role="tabpanel" aria-labelledby="viewActive" hidden>
-    <h2>Active management</h2>
     <p class="muted">Features the relay runs on its own, even with this page closed.</p>
-    <details class="feature" id="hdrFeature" open>
+    <details class="feature" id="hdrFeature">
     <summary><span class="feature-title">HDR detection</span><span class="pill" id="hdrFeaturePill">Off</span></summary>
     <div class="row spread feature-toggle">
       <span>Run a preset when HDR starts or stops</span>
@@ -1195,10 +1195,7 @@ async function load() {
   const session = await (await fetch("/ui/session", { credentials: "same-origin" })).json();
   showAuth(session.signed_in, session.token_required, session.auto);
   if (!session.signed_in) { say("presetsMsg", "Sign in with the relay token above."); return; }
-  showView(store.get("relayView") === "active" ? "active" : "presets", false);
-  $("hdrFeature").open = store.get("relayHdrOpen") !== "0";
-  $("hdrFeature").ontoggle = () => store.set("relayHdrOpen", $("hdrFeature").open ? "1" : "0");
-  if (view !== "active") refreshActive();  // for the On/Off badge
+  showView(store.get("relayView") === "active" ? "active" : "presets", false);  if (view !== "active") refreshActive();  // for the On/Off badge
   refreshStatus();
   api("/get/modelname").then(r => { $("model").textContent = r.value + " · " + location.host; })
     .catch(() => { $("model").textContent = location.host; });
