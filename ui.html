@@ -126,7 +126,39 @@ dialog::backdrop { background: rgb(0 0 0 / .45); }
 .msg.ok { color: var(--ok); } .msg.bad { color: var(--bad); } .msg.warn { color: var(--warn); }
 .dirty { color: var(--warn); font-size: 13px; }
 .warnicon { color: var(--warn); border-color: var(--warn); font-weight: 700; padding: 2px 8px; margin-right: 4px; }
+.views { display: flex; gap: 2px; border-bottom: 1px solid var(--line); margin: 0 0 14px; overflow-x: auto; }
+.view { border: 0; border-bottom: 2px solid transparent; border-radius: 0; background: none; padding: 8px 12px;
+  margin-bottom: -1px; font-weight: 600; color: var(--muted); white-space: nowrap; }
+.view:hover { color: var(--ink); }
+.view[aria-selected="true"] { color: var(--ink); border-bottom-color: var(--accent); }
+.view .pill { margin-left: 8px; font-weight: 500; }
+.pill.on { color: var(--ok); border-color: var(--ok); }
+.switch { display: inline-flex; align-items: center; gap: 10px; cursor: pointer; font-weight: 600; }
+.switch input { appearance: none; width: 42px; height: 24px; margin: 0; padding: 0; border: 0; border-radius: 99px;
+  background: var(--line); position: relative; cursor: pointer; transition: background .15s; }
+.switch input::after { content: ""; position: absolute; top: 3px; left: 3px; width: 18px; height: 18px; border-radius: 50%;
+  background: var(--card); box-shadow: 0 1px 2px rgb(0 0 0 / .3); transition: transform .15s; }
+.switch input:checked { background: var(--accent); }
+.switch input:checked::after { transform: translateX(18px); }
+.switch input:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.switch input:disabled { opacity: .5; cursor: default; }
+@media (prefers-reduced-motion: reduce) { .switch input, .switch input::after { transition: none; } }
+.facts { display: grid; grid-template-columns: max-content 1fr; gap: 8px 16px; margin: 14px 0 6px; align-items: center; }
+.facts dt { color: var(--muted); font-size: 14px; display: flex; align-items: center; gap: 6px; }
+.facts dd { margin: 0; overflow-wrap: anywhere; }
+.pill.detect { font-weight: 600; padding: 2px 11px; }
+.pill.detect.yes { color: var(--accent); border-color: var(--accent); }
+.pill.detect.no { color: var(--ink); }
+button.info { padding: 0 7px; min-width: 0; font-size: 12px; font-weight: 700; line-height: 18px; border-radius: 99px; color: var(--muted); }
+.help { font-size: 14px; margin: 4px 0 10px; padding: 8px 12px; border-left: 3px solid var(--line); }
+.modes { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 12px; margin: 16px 0 12px; }
+.modes label { display: flex; flex-direction: column; gap: 4px; font-size: 14px; font-weight: 600; }
+.modes select { width: 100%; font-weight: 400; }
+.checks.warnings { color: var(--warn); }
+.lastline { font-size: 14px; margin: 6px 0 0; }
 @media (max-width: 560px) {
+  .facts { grid-template-columns: 1fr; gap: 2px 0; }
+  .facts dd { margin-bottom: 8px; }
   .steps, .steps tbody, .steps tr, .steps td { display: block; width: 100%; }
   .steps tr { border-top: 1px solid var(--line); padding: 6px 0; }
   .steps td { border: 0; padding: 2px 0; text-align: left !important; }
@@ -164,20 +196,64 @@ dialog::backdrop { background: rgb(0 0 0 / .45); }
     </form>
   </header>
 
-  <nav class="presetbar" aria-label="Presets">
-    <div class="tabs" id="tabs"></div>
-    <div class="row addbox">
-      <button id="openLinks" type="button">Links</button>
-      <button id="addPreset" type="button">+ Add preset</button>
-      <span class="row" id="newBox" hidden>
-        <input id="newName" placeholder="new_preset_name" size="16" aria-label="New preset name">
-        <button id="create" class="primary" type="button">Create</button>
-        <button id="cancelNew" type="button">Cancel</button>
-      </span>
-    </div>
+  <nav class="views" id="views" role="tablist" aria-label="View">
+    <button class="view" id="viewPresets" type="button" role="tab" aria-controls="presetView" aria-selected="true">Presets</button>
+    <button class="view" id="viewActive" type="button" role="tab" aria-controls="activeView" aria-selected="false">Active management<span class="pill" id="activeBadge" hidden></span></button>
   </nav>
-  <div class="msg" id="presetsMsg"></div>
-  <div id="presets"></div>
+
+  <div id="presetView" role="tabpanel" aria-labelledby="viewPresets">
+    <nav class="presetbar" aria-label="Presets">
+      <div class="tabs" id="tabs"></div>
+      <div class="row addbox">
+        <button id="openLinks" type="button">Links</button>
+        <button id="addPreset" type="button">+ Add preset</button>
+        <span class="row" id="newBox" hidden>
+          <input id="newName" placeholder="new_preset_name" size="16" aria-label="New preset name">
+          <button id="create" class="primary" type="button">Create</button>
+          <button id="cancelNew" type="button">Cancel</button>
+        </span>
+      </div>
+    </nav>
+    <div class="msg" id="presetsMsg"></div>
+    <div id="presets"></div>
+  </div>
+
+  <section class="card" id="activeView" role="tabpanel" aria-labelledby="viewActive" hidden>
+    <div class="row spread">
+      <h2>Active management</h2>
+      <label class="switch"><input id="activeEnabled" type="checkbox" role="switch" disabled><span id="activeEnabledText">Off</span></label>
+    </div>
+    <p class="muted">The relay watches whether the projector is processing an HDR picture and switches to the picture
+      mode chosen for it when that changes. It runs inside the relay, so this page can be closed. It only switches away
+      from one of the two modes below; any other mode, such as Game or one picked by hand, is left alone, and nothing
+      changes while there is no signal.</p>
+    <dl class="facts">
+      <dt>HDR detected
+        <button class="info" id="detectInfo" type="button" aria-expanded="false" aria-controls="detectHelp"
+          title="Gamma Correction is greyed out by the projector while it processes HDR, so that is what the relay checks. Color Space is read as a cross-check.">?</button></dt>
+      <dd><span class="pill detect" id="detectState">Checking…</span></dd>
+      <dt>Picture mode</dt>
+      <dd id="activeMode">—</dd>
+      <dt>Readings</dt>
+      <dd class="muted" id="activeChecks">—</dd>
+    </dl>
+    <p class="muted help" id="detectHelp" hidden>Gamma Correction is greyed out by the projector while it processes
+      HDR, so the relay reads it every few seconds: greyed out means HDR, a value means no HDR. Color Space is read as a
+      cross-check (BT.2020 for HDR); a disagreement is only reported, never acted on. A reading counts after two
+      identical answers in a row. No signal also covers answers that fit neither case.</p>
+    <div class="modes">
+      <label>When HDR is detected<select id="hdrMode" disabled></select></label>
+      <label>When HDR is not detected<select id="sdrMode" disabled></select></label>
+    </div>
+    <div class="row">
+      <button class="primary" id="activeSave" type="button" disabled>Save</button>
+      <span class="dirty" id="activeDirty"></span>
+    </div>
+    <div class="msg" id="activeMsg"></div>
+    <ul class="checks warnings" id="activeWarnings"></ul>
+    <p class="lastline" id="activeLast"></p>
+    <p class="lastline muted" id="activeSkipped" hidden></p>
+  </section>
 
   <dialog id="confirm" aria-labelledby="confirmTitle">
     <h2 id="confirmTitle"></h2>
@@ -296,7 +372,8 @@ function showAuth(signedIn, required = true, auto = false) {
   $("authState").textContent = !required ? "No token required" : auto ? "Signed in automatically" : signedIn ? "Signed in" : "";
   $("token").hidden = $("signIn").hidden = signedIn || !required;
   $("signOut").hidden = !signedIn || !required || auto;  // signing out would just sign back in
-  document.querySelector(".presetbar").hidden = required && !signedIn;
+  document.querySelector(".presetbar").hidden = $("views").hidden = required && !signedIn;
+  if (required && !signedIn) showView("presets", false);
   $("token").value = "";
 }
 
@@ -601,6 +678,8 @@ $("openLinks").onclick = () => {
     ...Object.keys(saved).map(n => linkRow(n, "/preset/" + n + "?wait=20")),
     linkRow("Power on", "/power/on"),
     linkRow("Power off", "/power/off"),
+    linkRow("Active management on", "/active/on"),
+    linkRow("Active management off", "/active/off"),
   );
   $("links").showModal();
 };
@@ -899,12 +978,134 @@ function renderPreset(name) {
   return card;
 }
 
+// -- views --------------------------------------------------------------------------------
+
+let view = "presets";
+function showView(v, remember = true) {
+  view = v;
+  if (remember) store.set("relayView", v);
+  $("viewPresets").setAttribute("aria-selected", String(v === "presets"));
+  $("viewActive").setAttribute("aria-selected", String(v === "active"));
+  $("presetView").hidden = v !== "presets";
+  $("activeView").hidden = v !== "active";
+  if (v === "active") { renderActive(); refreshActive(); }
+}
+$("viewPresets").onclick = () => showView("presets");
+$("viewActive").onclick = () => showView("active");
+
+// -- active management ----------------------------------------------------------------------
+
+let active = null;      // last GET /active
+let activeForm = null;  // {enabled, hdr_mode, sdr_mode} as edited here
+let activeBusy = false;
+const DETECTED = { hdr: ["Yes", "yes"], sdr: ["No", "no"], no_signal: ["No signal", ""], off: ["Projector off", ""] };
+const activeSaved = () => active && { enabled: active.enabled, hdr_mode: active.hdr_mode, sdr_mode: active.sdr_mode };
+const activeDirty = () => !!activeForm && JSON.stringify(activeForm) !== JSON.stringify(activeSaved());
+const formKey = a => JSON.stringify([a.enabled, a.hdr_mode, a.sdr_mode, a.modes]);
+// The Add settings editor's source first; the relay's own list while /caps is still loading.
+const pictureModes = () => capFor("picture_mode").options || (active && active.modes) || [];
+const when = t => new Date(t).toLocaleString([], { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit", second: "2-digit" });
+
+function fillModes(sel, value) {
+  const modes = pictureModes();
+  const list = modes.includes(value) ? modes : [value, ...modes];
+  sel.replaceChildren(...list.map(o => el("option", {
+    value: o, selected: o === value, textContent: modes.length && !modes.includes(o) ? o + " (not offered)" : o,
+  })));
+}
+
+function updateActiveDirty() {
+  const dirty = activeDirty();
+  $("activeDirty").textContent = dirty ? "unsaved changes" : "";
+  $("activeSave").disabled = !dirty;
+}
+
+function renderActive() {
+  if (!active) return;
+  if (!activeDirty()) activeForm = activeSaved();
+  $("activeEnabled").checked = activeForm.enabled;
+  $("activeEnabledText").textContent = activeForm.enabled ? "On" : "Off";
+  fillModes($("hdrMode"), activeForm.hdr_mode);
+  fillModes($("sdrMode"), activeForm.sdr_mode);
+  $("activeEnabled").disabled = $("hdrMode").disabled = $("sdrMode").disabled = false;
+  updateActiveDirty();
+}
+
+function showActive(a) {
+  $("activeBadge").hidden = false;
+  $("activeBadge").textContent = a.enabled ? "On" : "Off";
+  $("activeBadge").className = "pill" + (a.enabled ? " on" : "");
+  const [text, kind] = DETECTED[a.state] || ["Checking…", ""];
+  $("detectState").textContent = text;
+  $("detectState").className = "pill detect " + kind;
+  const managed = [a.hdr_mode, a.sdr_mode].includes(a.picture_mode);
+  $("activeMode").textContent = a.picture_mode ? a.picture_mode + (managed ? "" : " (not one of the two below; left alone)") : "—";
+  const c = a.checks;
+  $("activeChecks").textContent = a.reachable === false ? "Projector not reachable; checking less often."
+    : !c ? "—"
+    : "Gamma Correction " + (c.gamma_correction === "err_inactive" ? "greyed out" : c.gamma_correction) +
+      " · Color Space " + c.color_space + " · Signal " + c.signal;
+  const warnings = [...a.warnings];
+  if (!a.saved) warnings.push("PRESETS_FILE (or ACTIVE_FILE) is not set on the relay, so these settings can't be saved; they last until the relay restarts.");
+  $("activeWarnings").replaceChildren(...warnings.map(w => el("li", { textContent: w })));
+  const act = a.last_action;
+  $("activeLast").textContent = !act ? "No automatic switch yet."
+    : "Last automatic switch: " + when(act.time) + ", " + (act.state === "hdr" ? "HDR" : "SDR") + " picture: " +
+      act.from + " → " + act.to + (act.ok ? "" : " (failed: " + act.error + ")");
+  const skip = a.last_skipped;
+  $("activeSkipped").hidden = !skip || (act && act.time > skip.time);
+  if (skip) $("activeSkipped").textContent = "Last left alone: " + when(skip.time) + ", " + (skip.state === "hdr" ? "HDR" : "SDR") +
+    " picture in " + skip.mode + ": " + skip.reason + ".";
+}
+
+async function refreshActive() {
+  if (activeBusy) return;
+  activeBusy = true;
+  try {
+    const a = await api("/active");
+    const before = active && formKey(active);
+    const wasDirty = activeDirty();
+    active = a;
+    showActive(a);
+    if (!wasDirty && formKey(a) !== before) renderActive(); else updateActiveDirty();
+  } catch (e) {
+    if (!(e instanceof AuthError)) say("activeMsg", e.message, "bad");
+  } finally { activeBusy = false; }
+}
+
+$("activeEnabled").onchange = () => {
+  activeForm.enabled = $("activeEnabled").checked;
+  $("activeEnabledText").textContent = activeForm.enabled ? "On" : "Off";
+  updateActiveDirty();
+};
+$("hdrMode").onchange = () => { activeForm.hdr_mode = $("hdrMode").value; updateActiveDirty(); };
+$("sdrMode").onchange = () => { activeForm.sdr_mode = $("sdrMode").value; updateActiveDirty(); };
+$("detectInfo").onclick = () => {
+  const open = $("detectHelp").hidden;
+  $("detectHelp").hidden = !open;
+  $("detectInfo").setAttribute("aria-expanded", String(open));
+};
+$("activeSave").onclick = async () => {
+  $("activeSave").disabled = true;
+  try {
+    active = await api("/active", {
+      method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify(activeForm),
+    });
+    activeForm = activeSaved();
+    say("activeMsg", active.saved ? "Saved." : "Applied until the relay restarts.", "ok");
+    showActive(active);
+    renderActive();
+  } catch (e) { say("activeMsg", e.message, "bad"); updateActiveDirty(); }
+};
+
 // -- load ---------------------------------------------------------------------------------
 
 async function load() {
   const session = await (await fetch("/ui/session", { credentials: "same-origin" })).json();
   showAuth(session.signed_in, session.token_required, session.auto);
   if (!session.signed_in) { say("presetsMsg", "Sign in with the relay token above."); return; }
+  showView(store.get("relayView") === "active" ? "active" : "presets", false);
+  if (view !== "active") refreshActive();  // for the On/Off badge
   refreshStatus();
   api("/get/modelname").then(r => { $("model").textContent = r.value + " · " + location.host; })
     .catch(() => { $("model").textContent = location.host; });
@@ -924,6 +1125,7 @@ async function load() {
     presetCommands = c.preset_commands;
     if (editable) say("presetsMsg", "");
     renderCurrent();
+    renderActive();
   } catch (e) {
     say("presetsMsg", "Could not read projector options: " + e.message, "bad");
   }
@@ -944,11 +1146,15 @@ checkVersion();
 setInterval(checkVersion, 5000);
 
 load();
-let lastPoll = 0;
+let lastPoll = 0, lastActivePoll = 0;
 setInterval(() => {
   const signedIn = !$("signOut").hidden || /automatically|No token/.test($("authState").textContent);
   const every = Date.now() < fastUntil || /startup|cooling/.test(powerState || "") ? 1000 : 5000;
   if (signedIn && Date.now() - lastPoll >= every) { lastPoll = Date.now(); refreshStatus(); }
+  if (signedIn && view === "active" && document.visibilityState === "visible" && Date.now() - lastActivePoll >= 3000) {
+    lastActivePoll = Date.now();
+    refreshActive();
+  }
 }, 1000);
 </script>
 </body>
