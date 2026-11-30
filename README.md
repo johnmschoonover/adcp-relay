@@ -275,7 +275,14 @@ The relay does the work in the background, so the page can be closed.
 - **When HDR is detected** and **When HDR is not detected** pick a preset each,
   shown with the picture mode it selects, such as `hdr (Cinema Film 1)`. The
   defaults are the built-in `hdr` and `sdr` presets.
-- **Save** stores the switch and both presets.
+- **Per-input presets**, collapsed below the two dropdowns, are optional. They
+  give an input its own pair, for example a different HDR preset for a
+  streaming box than for a disc player. Each input the projector offers has the
+  same two dropdowns. Their first option, **Default (…)**, uses the pair above
+  for that case, so one input can override HDR only. The current input is
+  marked. A default install has no overrides, and every input uses the default
+  pair.
+- **Save** stores the switch, both presets and any per-input presets.
 
 How it decides:
 
@@ -292,11 +299,13 @@ How it decides:
   readings in a row, so a switch happens about 8 to 12 seconds after the
   picture changes.
 - It acts only when the picture *changes* to HDR or SDR: on power-on, after a
-  source or signal change, when you turn it on, and after a preset run from the
-  remote or the page. It then runs the chosen preset, exactly as `/preset/<name>`
+  source or signal change, after an input change, when you turn it on, and after
+  a preset run from the remote or the page. It reads the current input with each
+  check and uses the pair in effect for that input. It then runs the chosen preset, exactly as `/preset/<name>`
   would. No signal, or an answer that fits neither case, never causes a switch,
   so ending a title or changing sources does not make it flip.
-- It only takes over from the picture mode of one of the two presets. Any other
+- It only takes over from the picture mode of one of the two presets in effect
+  for the current input. Any other
   mode, such as Game from the `game` preset or a mode picked by hand, is left
   alone. If the projector is already in the target preset's picture mode, it
   does nothing.
@@ -304,7 +313,10 @@ How it decides:
   After running a preset itself it pauses for 20 seconds, and that run does not
   count as a change.
 - It does nothing, and the page warns, when a chosen preset no longer exists,
-  sets no picture mode, or both presets select the same one.
+  sets no picture mode, or both presets select the same one. These warnings are
+  given for each input's own pair too, naming the input, and that input is then
+  left alone while the others carry on. The page also warns about presets set
+  for an input this projector does not have.
 
 Settings saved before active management chose presets (`hdr_mode` and
 `sdr_mode`) are still read: each mode becomes the preset that selects it, if
@@ -345,8 +357,8 @@ Every control route accepts GET or POST and needs the token.
 | `/get/<command>[?suffix=]` | Read any ADCP setting. |
 | `/values?names=a,b:suffix` | Read several picture settings at once (null when greyed out). |
 | `/presets` | List presets. `PUT` / `DELETE /presets/<name>` save or remove one; a GET can never change them. Presets run one at a time; a second request waits for the first. |
-| `/active` | Active management: settings, detected state (`off`, `no_signal`, `sdr`, `hdr`), current picture mode, each chosen preset's picture mode, the raw readings, warnings, and the last automatic switch and the last time it left the mode alone. |
-| `PUT /active` | Save `{"enabled": true, "hdr_preset": "hdr", "sdr_preset": "sdr"}`. Both presets must exist. |
+| `/active` | Active management: settings including `inputs`, detected state (`off`, `no_signal`, `sdr`, `hdr`), current picture mode and `input`, each chosen preset's picture mode, the pair in effect for the current input (`effective`), the raw readings, warnings, and the last automatic switch and the last time it left the mode alone. |
+| `PUT /active` | Save `{"enabled": true, "hdr_preset": "hdr", "sdr_preset": "sdr", "inputs": {"hdmi2": {"hdr_preset": "uhd", "sdr_preset": null}}}`. `inputs` is optional; `null` means the default for that case. Every named preset must exist, and once the projector's options have been read, every input too. |
 | `/active/<on\|off>` | Turn active management on or off, keeping the chosen presets. |
 | `/caps` | What this projector supports. The first call makes about 200 round trips. |
 | `/status` | Power state, input, `hdr` (true, false, or null for off / no signal) from active management's last reading, which is updated even while it is off, and `last_preset` (name, time, and whether a request or active management ran it); never changes anything. |
