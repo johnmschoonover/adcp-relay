@@ -296,13 +296,14 @@ async def power_on(request: web.Request) -> web.Response:
         # is harmless when the unit is reachable, and avoids waiting out a connect
         # timeout before falling back to it.
         await asyncio.to_thread(wake_on_lan, mac)
-    request.app[ACTIVE].wake.set()
     try:
         await asyncio.wait_for(projector.power_on(), timeout=6 if mac else None)
     except (AdcpConnectionError, AdcpTimeoutError, OSError, TimeoutError):
         if not mac:
             raise
         return _json(202, ok=True, action="wake-on-lan sent; projector booting")
+    finally:
+        request.app[ACTIVE].wake.set()
     return _json(200, ok=True, action="power on")
 
 
