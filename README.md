@@ -534,6 +534,7 @@ preset cannot cut the relay off from the projector.
 | `tests/` | Tests against a fake projector (`fake_projector.py`, `hdrfake.py`). |
 | `.github/workflows/ci.yml` | Runs the tests on Python 3.12–3.14 for pushes to `main` and every pull request. |
 | `.github/dependabot.yml` | Weekly grouped update PRs for the Python dependencies and the pinned GitHub Actions. |
+| `.github/workflows/dependabot-automerge.yml` | Squash-merges Dependabot's minor and patch updates once CI passes; major updates wait for review. |
 
 ## Development
 
@@ -543,7 +544,8 @@ uv run pytest    # the tests need no projector
 ```
 
 `main` is protected: changes go through a pull request, which needs CI to pass
-and is squash-merged.
+and is squash-merged. Auto-merge is enabled, so a pull request can be set to
+merge itself once CI passes.
 
 ## Not affiliated
 
