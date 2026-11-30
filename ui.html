@@ -295,6 +295,34 @@ button.info { padding: 0 7px; min-width: 0; font-size: 12px; font-weight: 700; l
     <p class="lastline" id="activeLast"></p>
     <p class="lastline muted" id="activeSkipped" hidden></p>
     </details>
+    <details class="feature" id="rateFeature">
+    <summary><span class="feature-title">Frame-rate rules</span><span class="pill" id="rateFeaturePill">Off</span></summary>
+    <div class="row spread feature-toggle">
+      <span>Set Motionflow by the signal's frame rate</span>
+      <label class="switch"><input id="rateEnabled" type="checkbox" role="switch" disabled><span id="rateEnabledText">Off</span></label>
+    </div>
+    <p class="muted">Film-rate signals (23.976 or 24 frames a second) and video-rate signals (25 to 120) each get
+      their own Motionflow setting. The relay changes only Motionflow, only when the rate changes class, and only in the
+      picture modes of the HDR detection presets for the current input, even while HDR detection is off. After a preset
+      runs, this rule has the last word on Motionflow.</p>
+    <dl class="facts">
+      <dt>Frame rate</dt>
+      <dd id="rateNow">—</dd>
+      <dt>Motionflow</dt>
+      <dd id="rateMotionflow">—</dd>
+    </dl>
+    <div class="modes">
+      <label>Film (24p)<select id="rateFilm" disabled></select></label>
+      <label>Video (25 to 120 Hz)<select id="rateVideo" disabled></select></label>
+    </div>
+    <div class="row">
+      <button class="primary" id="rateSave" type="button" disabled>Save</button>
+      <span class="dirty" id="rateDirty"></span>
+    </div>
+    <div class="msg" id="rateMsg"></div>
+    <p class="lastline" id="rateLast"></p>
+    <p class="lastline muted" id="rateSkipped" hidden></p>
+    </details>
   </section>
 
   <dialog id="confirm" aria-labelledby="confirmTitle">
@@ -1104,12 +1132,15 @@ const modeLabel = m => MODE_LABELS[m] || m;
 const tidyInputs = inputs => Object.fromEntries(Object.keys(inputs).sort()
   .filter(i => inputs[i].hdr_preset || inputs[i].sdr_preset)
   .map(i => [i, { hdr_preset: inputs[i].hdr_preset || null, sdr_preset: inputs[i].sdr_preset || null }]));
-const activeSaved = () => active && {
-  enabled: active.enabled, hdr_preset: active.hdr_preset, sdr_preset: active.sdr_preset, inputs: tidyInputs(active.inputs),
-};
-const activeDirty = () => !!activeForm &&
-  JSON.stringify({ ...activeForm, inputs: tidyInputs(activeForm.inputs) }) !== JSON.stringify(activeSaved());
-const formKey = a => JSON.stringify([a.enabled, a.hdr_preset, a.sdr_preset, tidyInputs(a.inputs)]);
+// The form holds both sections; each section's Save sends only its own edits.
+const hdrPart = f => ({ enabled: f.enabled, hdr_preset: f.hdr_preset, sdr_preset: f.sdr_preset, inputs: tidyInputs(f.inputs) });
+const activeSaved = () => active && { ...hdrPart(active), framerate: { ...active.framerate } };
+const hdrDirty = () => !!activeForm && JSON.stringify(hdrPart(activeForm)) !== JSON.stringify(hdrPart(active));
+const rateDirty = () => !!activeForm && JSON.stringify(activeForm.framerate) !== JSON.stringify(active.framerate);
+const activeDirty = () => hdrDirty() || rateDirty();
+const formKey = a => JSON.stringify([hdrPart(a), a.framerate]);
+const MOTIONFLOW_LABELS = { off: "Off", smooth_high: "Smooth High", smooth_low: "Smooth Low", true_cinema: "True Cinema" };
+const motionflowLabel = v => MOTIONFLOW_LABELS[v] || v;
 const inputName = i => SUFFIXES[i] || i;
 const presetMode = name => (saved[name] || []).filter(s => s[0] === "picture_mode").map(s => s[1]).pop();
 const when = t => new Date(t).toLocaleString([], { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit", second: "2-digit" });
@@ -1162,11 +1193,18 @@ function markInput() {
 }
 
 function updateActiveDirty() {
-  const dirty = activeDirty();
   const overrides = activeForm ? Object.keys(tidyInputs(activeForm.inputs)).length : 0;
   $("inputCount").textContent = overrides ? "(" + overrides + " set)" : "(none)";
-  $("activeDirty").textContent = dirty ? "unsaved changes" : "";
-  $("activeSave").disabled = !dirty;
+  $("activeDirty").textContent = hdrDirty() ? "unsaved changes" : "";
+  $("activeSave").disabled = !hdrDirty();
+  $("rateDirty").textContent = rateDirty() ? "unsaved changes" : "";
+  $("rateSave").disabled = !rateDirty();
+}
+
+function fillMotionflow(sel, value) {
+  const options = capFor("motionflow").options || [];
+  sel.replaceChildren(...(options.includes(value) ? options : [value, ...options]).map(o =>
+    el("option", { value: o, selected: o === value, textContent: motionflowLabel(o) })));
 }
 
 function renderActive() {
@@ -1177,16 +1215,35 @@ function renderActive() {
   fillPresets($("hdrPreset"), activeForm.hdr_preset);
   fillPresets($("sdrPreset"), activeForm.sdr_preset);
   $("activeEnabled").disabled = $("hdrPreset").disabled = $("sdrPreset").disabled = false;
+  $("rateEnabled").checked = activeForm.framerate.enabled;
+  $("rateEnabledText").textContent = activeForm.framerate.enabled ? "On" : "Off";
+  fillMotionflow($("rateFilm"), activeForm.framerate.film);
+  fillMotionflow($("rateVideo"), activeForm.framerate.video);
+  $("rateEnabled").disabled = $("rateFilm").disabled = $("rateVideo").disabled = false;
   renderInputs();
   updateActiveDirty();
 }
 
 function showActive(a) {
+  const anyOn = a.enabled || a.framerate.enabled;
   $("activeBadge").hidden = false;
-  $("activeBadge").textContent = a.enabled ? "On" : "Off";
-  $("activeBadge").className = "pill" + (a.enabled ? " on" : "");
+  $("activeBadge").textContent = anyOn ? "On" : "Off";
+  $("activeBadge").className = "pill" + (anyOn ? " on" : "");
   $("hdrFeaturePill").textContent = a.enabled ? "On" : "Off";
   $("hdrFeaturePill").className = "pill" + (a.enabled ? " on" : "");
+  $("rateFeaturePill").textContent = a.framerate.enabled ? "On" : "Off";
+  $("rateFeaturePill").className = "pill" + (a.framerate.enabled ? " on" : "");
+  $("rateNow").textContent = a.rate ? a.rate + " · " + (a.rate_class === "film" ? "film" : a.rate_class === "video" ? "video" : "settling")
+    : a.state === "off" ? "—" : "Unknown (no action)";
+  $("rateMotionflow").textContent = !a.motionflow ? "—"
+    : a.motionflow === "err_inactive" ? "Greyed out in this picture mode" : motionflowLabel(a.motionflow);
+  const ract = a.rate_last_action;
+  $("rateLast").textContent = !ract ? "No automatic change yet."
+    : "Last automatic change: " + when(ract.time) + ", " + ract.class + " (" + ract.rate + "): Motionflow " +
+      motionflowLabel(ract.from) + " → " + motionflowLabel(ract.to) + (ract.ok ? "" : " failed: " + ract.error);
+  const rskip = a.rate_last_skipped;
+  $("rateSkipped").hidden = !rskip || (ract && ract.time > rskip.time);
+  if (rskip) $("rateSkipped").textContent = "Last left alone: " + when(rskip.time) + ", " + rskip.class + " (" + rskip.rate + "): " + rskip.reason;
   const [text, kind] = DETECTED[a.state] || ["Checking…", ""];
   $("detectState").textContent = text;
   $("detectState").className = "pill detect " + kind;
@@ -1242,19 +1299,32 @@ $("detectInfo").onclick = () => {
   $("detectHelp").hidden = !open;
   $("detectInfo").setAttribute("aria-expanded", String(open));
 };
-$("activeSave").onclick = async () => {
-  $("activeSave").disabled = true;
+$("rateEnabled").onchange = () => {
+  activeForm.framerate.enabled = $("rateEnabled").checked;
+  $("rateEnabledText").textContent = activeForm.framerate.enabled ? "On" : "Off";
+  updateActiveDirty();
+};
+$("rateFilm").onchange = () => { activeForm.framerate.film = $("rateFilm").value; updateActiveDirty(); };
+$("rateVideo").onchange = () => { activeForm.framerate.video = $("rateVideo").value; updateActiveDirty(); };
+
+// Saves one section, keeping the saved settings of the other and its unsaved edits in the form.
+async function saveActive(section) {
+  const button = $(section === "rate" ? "rateSave" : "activeSave");
+  const msg = section === "rate" ? "rateMsg" : "activeMsg";
+  button.disabled = true;
+  const body = section === "rate" ? { ...hdrPart(active), framerate: activeForm.framerate }
+    : { ...hdrPart(activeForm), framerate: active.framerate };
   try {
-    active = await api("/active", {
-      method: "PUT", headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ ...activeForm, inputs: tidyInputs(activeForm.inputs) }),
-    });
-    activeForm = structuredClone(activeSaved());
-    say("activeMsg", active.saved ? "Saved." : "Applied until the relay restarts.", "ok");
+    active = await api("/active", { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+    activeForm = section === "rate" ? { ...activeForm, framerate: { ...active.framerate } }
+      : { ...structuredClone(hdrPart(active)), framerate: activeForm.framerate };
+    say(msg, active.saved ? "Saved." : "Applied until the relay restarts.", "ok");
     showActive(active);
     renderActive();
-  } catch (e) { say("activeMsg", e.message, "bad"); updateActiveDirty(); }
-};
+  } catch (e) { say(msg, e.message, "bad"); updateActiveDirty(); }
+}
+$("activeSave").onclick = () => saveActive("hdr");
+$("rateSave").onclick = () => saveActive("rate");
 
 // -- load ---------------------------------------------------------------------------------
 
