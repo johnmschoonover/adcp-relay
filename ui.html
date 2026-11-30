@@ -59,8 +59,6 @@ button.danger-fill { background: var(--bad); border-color: var(--bad); color: va
 #settingsRows tr.changed td.name { color: var(--accent); }
 #settingsRows tr.changed { background: color-mix(in srgb, var(--accent) 9%, transparent); }
 #settingsRows tr.locked td.name { color: var(--muted); }
-#settingsPending tr.changed { background: color-mix(in srgb, var(--accent) 9%, transparent); }
-#settingsPending tr.changed td.name { color: var(--accent); }
 #settings td.pick { width: 1%; padding-right: 2px; }
 #settings td.name label { cursor: pointer; }
 #settings tr.locked td.name label { cursor: default; }
@@ -167,7 +165,7 @@ button.info { padding: 0 7px; min-width: 0; font-size: 12px; font-weight: 700; l
 @media (max-width: 560px) {
   .facts { grid-template-columns: 1fr; gap: 2px 0; }
   .facts dd { margin-bottom: 8px; }
-  #settingsRows td.now, #settingsPending td.now { white-space: normal; font-size: 12px; }
+  #settingsRows td.now { white-space: normal; font-size: 12px; }
   #settings td select { max-width: 112px; }
   #settings td input[type=number] { width: 72px; }
   .steps, .steps tbody, .steps tr, .steps td { display: block; width: 100%; }
@@ -281,7 +279,7 @@ button.info { padding: 0 7px; min-width: 0; font-size: 12px; font-weight: 700; l
       <input id="settingsFilter" type="search" placeholder="Filter" aria-label="Filter settings" size="18">
     </div>
     <p class="muted" id="settingsNote"></p>
-    <div class="settings-scroll"><table class="links"><tbody id="settingsPending"></tbody><tbody id="settingsRows"></tbody></table></div>
+    <div class="settings-scroll"><table class="links"><tbody id="settingsRows"></tbody></table></div>
     <div class="row spread" style="margin-top: 12px">
       <span class="muted" id="settingsCount">Nothing ticked</span>
       <div class="row">
@@ -581,7 +579,6 @@ async function openSettings(name, onDone) {
   $("settingsFilter").value = "";
   $("settingsNote").textContent = "Reading current values from the projector…";
   $("settingsRows").replaceChildren();
-  $("settingsPending").replaceChildren();
   const checked = new Set();  // keys ticked to add
   const updateCount = () => {
     $("settingsCount").textContent = checked.size ? checked.size + " to add" : "Nothing ticked";
@@ -620,15 +617,13 @@ async function openSettings(name, onDone) {
     if (locked) e.tr.classList.add("locked");
     e.box = el("input", { type: "checkbox", id: "addSetting" + i, disabled: !eligible(e) });
     e.box.setAttribute("aria-label", "Add " + title + " to the preset");
-    e.box.onchange = () => { setTicked(e, e.box.checked); refresh(); place(e, e.box); };
+    e.box.onchange = () => { setTicked(e, e.box.checked); refresh(); };
     e.ctl = valueControl([cmd, value, sfx], v => {
       e.value = v;
       e.box.disabled = !eligible(e);
       setTicked(e, v !== "");
       refresh();
     });
-    // Selects move on pick; number fields on Enter/blur, so they do not jump mid-typing.
-    e.ctl.addEventListener("change", () => place(e, e.ctl));
     if (locked) e.ctl.disabled = true;
     e.tr.append(
       el("td", { className: "pick" }, e.box),
@@ -638,7 +633,6 @@ async function openSettings(name, onDone) {
     );
     return e;
   });
-  const pendingHead = el("tr", { className: "section" }, el("th", { colSpan: 4, textContent: "To add" }));
   const items = [];  // group headings and rows, in list order
   const groups = [];  // {name, head, box, count}
   for (const e of entries) {
@@ -650,7 +644,6 @@ async function openSettings(name, onDone) {
         const scope = entries.filter(x => x.group === g.name && eligible(x) && matches(x));
         for (const x of scope) setTicked(x, g.box.checked);
         refresh();
-        for (const x of scope) place(x, null);
       };
       groups.push(g);
       items.push(g.head);
@@ -671,28 +664,11 @@ async function openSettings(name, onDone) {
       g.count.textContent = n ? n + " ticked" : "";
     }
   }
-  function place(e, focus) {
-    const pending = $("settingsPending");
-    const on = checked.has(e.key);
-    if (on && e.tr.parentNode !== pending) {
-      pending.append(e.tr);
-      e.tr.hidden = false;
-      $("settingsRows").closest(".settings-scroll").scrollTo({ top: 0, behavior: "smooth" });
-    } else if (!on && e.tr.parentNode === pending) {
-      const after = items.slice(items.indexOf(e.tr) + 1).find(r => r.parentNode === $("settingsRows"));
-      $("settingsRows").insertBefore(e.tr, after || null);
-      e.tr.hidden = !matches(e);
-    } else return;
-    const any = pending.querySelectorAll("tr:not(.section)").length > 0;
-    if (any && pendingHead.parentNode !== pending) pending.prepend(pendingHead);
-    if (!any) pendingHead.remove();
-    if (focus) focus.focus({ preventScroll: true });
-  }
   $("settingsRows").replaceChildren(...items);
   refresh();
   $("settingsFilter").oninput = () => {
     query = $("settingsFilter").value.trim().toLowerCase();
-    for (const e of entries) if (e.tr.parentNode === $("settingsRows")) e.tr.hidden = !matches(e);
+    for (const e of entries) e.tr.hidden = !matches(e);
     refresh();
   };
   $("settingsFilter").focus();

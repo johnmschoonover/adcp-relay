@@ -207,8 +207,8 @@ value ticks its row, and unticking keeps what you typed. The box on a group
 heading ticks or clears the whole group, such as all of Calibration; with a
 filter typed it acts only on the rows the filter shows. A setting the projector
 greys out right now starts blank and can be ticked once you enter a value.
-Ticked rows move to a **To add** section at the top, where you can adjust them
-before adding. New rows are placed to suit the ordering rules below.
+Ticked rows stay where they are and are highlighted, so the list never jumps
+while you work through it. New rows are placed to suit the ordering rules below.
 
 **Ordering warnings.** A **!** appears next to a row whose position is known to
 cause trouble:
