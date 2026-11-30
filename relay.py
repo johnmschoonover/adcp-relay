@@ -14,6 +14,9 @@ Every control endpoint accepts GET or POST so any remote or script can use eithe
     /preset/<name>/verify    apply, reading every setting back after it is set and again at the end
     /presets                 list the configured presets
     PUT/DELETE /presets/<name>  save (JSON {"steps": [...]}) or remove a preset in PRESETS_FILE
+    /active                  active management: HDR/SDR detection and its picture-mode switching
+    PUT /active              save {"enabled": bool, "hdr_mode": ..., "sdr_mode": ...}
+    /active/<on|off>         turn active management on or off
     /ui                      browser page for status and preset editing (no token to load it)
     /ui/login /ui/logout /ui/session   browser sign-in: the token once, then an HttpOnly cookie
     /caps                    what this unit supports (options and ranges)
@@ -24,6 +27,7 @@ Config (environment):
     PROJECTOR_HOST       required
     PROJECTOR_PASSWORD   ADCP admin password (default "Projector")
     PRESETS_FILE         JSON file of named presets (see DEFAULT_PRESETS); needed to save edits
+    ACTIVE_FILE          active-management settings (default: active.json next to PRESETS_FILE)
     PROJECTOR_MAC        optional; enables Wake-on-LAN when the unit is unreachable
     RELAY_TOKEN          optional; if set, requests need ?token=... or X-Token header
     UI_AUTO_LOGIN        browsers signed in to /ui without the token: "open" (default, every
@@ -35,6 +39,7 @@ Config (environment):
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import hashlib
 import hmac
 import ipaddress
@@ -45,6 +50,7 @@ import os
 import re
 import socket
 from collections.abc import Awaitable, Callable
+from datetime import datetime
 from pathlib import Path
 
 from aiohttp import web
@@ -127,6 +133,16 @@ DEFAULT_PRESETS: Presets = {
     ],
 }
 STEP_KEYS = frozenset({"command", "value", "suffix"})
+
+type ActiveConfig = dict[str, object]
+ACTIVE_DEFAULT: ActiveConfig = {"enabled": False, "hdr_mode": "cinema_film1", "sdr_mode": "cinema_film2"}
+POWER_EVERY = 15.0
+DETECT_EVERY = 4.0
+MAX_BACKOFF = 120.0
+SETTLE_READINGS = 2
+COOLDOWN = 20.0
+SWITCH_WAIT = 10.0
+_SIGNAL = re.compile(r"^\d+x\d+")
 
 # Only simple identifiers may reach the projector; never forward raw text.
 _IDENT = re.compile(r"^[a-z0-9_]{1,32}$")
@@ -280,6 +296,7 @@ async def power_on(request: web.Request) -> web.Response:
         # is harmless when the unit is reachable, and avoids waiting out a connect
         # timeout before falling back to it.
         await asyncio.to_thread(wake_on_lan, mac)
+    request.app[ACTIVE].wake.set()
     try:
         await asyncio.wait_for(projector.power_on(), timeout=6 if mac else None)
     except (AdcpConnectionError, AdcpTimeoutError, OSError, TimeoutError):
@@ -291,6 +308,7 @@ async def power_on(request: web.Request) -> web.Response:
 
 async def power_off(request: web.Request) -> web.Response:
     await request.app[PROJECTOR].power_off()
+    request.app[ACTIVE].wake.set()
     return _json(200, ok=True, action="power off")
 
 
@@ -420,6 +438,23 @@ def _same(reported: object, sent: object) -> bool:
 
 
 async def _run_preset(request: web.Request, verify: bool) -> web.Response:
+    name = _ident(request.match_info["name"])
+    steps = request.app[PRESETS].get(name)
+    if steps is None:
+        raise web.HTTPNotFound(text=f"no preset {name!r}")
+    active = request.app[ACTIVE]
+    # One preset at a time, and active management stays out of the way meanwhile.
+    async with active.preset_lock:
+        active.preset_runs += 1
+        try:
+            return await _run_steps(request.app[PROJECTOR], name, steps, _wait_deadline(request), verify)
+        finally:
+            active.rearm()
+
+
+async def _run_steps(
+    projector: Projector, name: str, steps: list[Step], deadline: float, verify: bool
+) -> web.Response:
     """Apply each step in order, all sharing one ?wait= window.
 
     A step that fails is reported and the rest still run, so one setting the unit
@@ -427,12 +462,6 @@ async def _run_preset(request: web.Request, verify: bool) -> web.Response:
     read back right after it is set ("now") and once more after the last step
     ("final"), which catches a later step undoing an earlier one.
     """
-    name = _ident(request.match_info["name"])
-    steps = request.app[PRESETS].get(name)
-    if steps is None:
-        raise web.HTTPNotFound(text=f"no preset {name!r}")
-    projector = request.app[PROJECTOR]
-    deadline = _wait_deadline(request)
     results: list[dict[str, object]] = []
     for step in steps:
         command, value, suffix = step["command"], step["value"], step.get("suffix")
@@ -513,12 +542,12 @@ def _check_step(step: Step, caps: dict[str, dict[str, object]]) -> None:
         raise web.HTTPBadRequest(text=f"{name} is {command.kind.value}, not settable")
 
 
-def _write_presets(path: str, presets: Presets) -> None:
+def _write_json(path: str, data: object) -> None:
     """Replace the file atomically, keeping the previous version as <path>.bak."""
     target = Path(path)
     tmp = target.with_name(target.name + ".tmp")
     with open(tmp, "w", encoding="utf-8") as fh:
-        json.dump(presets, fh, indent=2)
+        json.dump(data, fh, indent=2)
         fh.write("\n")
         fh.flush()
         os.fsync(fh.fileno())
@@ -532,7 +561,7 @@ async def _store_presets(app: web.Application, presets: Presets) -> None:
     if path is None:
         raise web.HTTPConflict(text="PRESETS_FILE is not set; edits would not survive a restart")
     try:
-        await asyncio.to_thread(_write_presets, path, presets)
+        await asyncio.to_thread(_write_json, path, presets)
     except OSError as err:
         log.error("saving presets to %s failed: %s", path, err)
         raise web.HTTPInternalServerError(text=f"could not save presets: {err.strerror}") from None
@@ -566,6 +595,307 @@ async def delete_preset(request: web.Request) -> web.Response:
             raise web.HTTPNotFound(text=f"no preset {name!r}")
         await _store_presets(request.app, presets)
     return _json(200, ok=True, deleted=name)
+
+
+# -- active management ------------------------------------------------------------------
+#
+# A VW295ES reports the same `signal` for SDR and HDR, `hdr ?` is the setting rather than
+# what was detected, and `hdr_auto` / `hdmi_signal_format` answer err_cmd. What does
+# differ: the firmware greys out Gamma Correction (err_inactive) while it processes HDR.
+# Color Space follows too (bt2020), but it is a per-mode user setting, so it is only a
+# cross-check.
+
+
+def _now() -> str:
+    return datetime.now().astimezone().isoformat(timespec="seconds")
+
+
+async def _query(projector: Projector, command: str) -> str:
+    """Current value, or the projector's err_* reply."""
+    try:
+        return str(await projector.send(get_command(command).query()))
+    except CommandError as err:
+        return err.reply
+
+
+def _classify(reading: dict[str, str]) -> str:
+    # In standby or without a picture, picture settings are greyed out too, so only a
+    # readable picture_mode and a real resolution make a greyed-out gamma mean HDR.
+    if not _SIGNAL.match(reading["signal"]) or reading["picture_mode"].startswith("err_"):
+        return "no_signal"
+    gamma = reading["gamma_correction"]
+    if gamma == "err_inactive":
+        return "hdr"
+    return "no_signal" if gamma.startswith("err_") else "sdr"
+
+
+def _check_active(config: object) -> ActiveConfig:
+    if not isinstance(config, dict) or config.keys() != ACTIVE_DEFAULT.keys():
+        raise ValueError('active settings: want {"enabled": ..., "hdr_mode": ..., "sdr_mode": ...}')
+    if not isinstance(config["enabled"], bool):
+        raise ValueError("active settings: enabled must be true or false")
+    for key in ("hdr_mode", "sdr_mode"):
+        if not isinstance(config[key], str) or not _IDENT.match(config[key]):
+            raise ValueError(f"active settings: {key} must be a picture mode name")
+    return dict(config)
+
+
+class Active:
+    """Background watcher that switches picture mode between HDR and SDR pictures."""
+
+    def __init__(self, app: web.Application, config: ActiveConfig, path: str | None) -> None:
+        self.app = app
+        self.config = config
+        self.path = path
+        self.preset_lock = asyncio.Lock()
+        self.preset_runs = 0
+        self.save_lock = asyncio.Lock()
+        self.wake = asyncio.Event()
+        self.modes: list[str] | None = None
+        self.power: str | None = None
+        self.reachable: bool | None = None
+        self.reading: dict[str, str] | None = None
+        self.state: str | None = None
+        self.armed = False
+        self.last_action: dict[str, object] | None = None
+        self.last_skipped: dict[str, object] | None = None
+        self._candidate: str | None = None
+        self._seen = 0
+        self._cooldown_until = 0.0
+        self._mismatch = False
+        self._task: asyncio.Task[None] | None = None
+
+    def start(self) -> None:
+        self._task = asyncio.create_task(self.run())
+
+    async def stop(self) -> None:
+        if self._task:
+            self._task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await self._task
+
+    def rearm(self) -> None:
+        """Judge the next settled reading afresh, e.g. after a preset changed the picture mode."""
+        self.armed = True
+        self._candidate, self._seen = None, 0
+
+    def mode_options(self) -> list[str] | None:
+        cap = self.app[CAPS].get("picture_mode")
+        return (cap and cap.get("options")) or self.modes  # type: ignore[return-value]
+
+    def problems(self) -> list[str]:
+        hdr, sdr = self.config["hdr_mode"], self.config["sdr_mode"]
+        problems = []
+        if hdr == sdr:
+            problems.append(f"Both cases use {hdr}, so there is nothing to switch.")
+        options = self.mode_options()
+        for mode in dict.fromkeys((hdr, sdr)):
+            if options and mode not in options:
+                problems.append(f"{mode} is not a picture mode this projector offers.")
+        return problems
+
+    def snapshot(self) -> dict[str, object]:
+        warnings = self.problems()
+        if self._mismatch and self.reading:
+            warnings.append(
+                f"Color Space reads {self.reading['color_space']}, which does not match an "
+                f"{'HDR' if self.state == 'hdr' else 'SDR'} picture; going by Gamma Correction."
+            )
+        mode = self.reading and self.reading["picture_mode"]
+        return {
+            "ok": True,
+            **self.config,
+            "saved": self.path is not None,
+            "state": self.state,
+            "power": self.power,
+            "reachable": self.reachable,
+            "picture_mode": None if not mode or mode.startswith("err_") else mode,
+            "checks": self.reading,
+            "modes": self.mode_options(),
+            "warnings": warnings,
+            "last_action": self.last_action,
+            "last_skipped": self.last_skipped,
+        }
+
+    async def update(self, config: ActiveConfig) -> None:
+        async with self.save_lock:
+            if self.path is not None:
+                try:
+                    await asyncio.to_thread(_write_json, self.path, config)
+                except OSError as err:
+                    log.error("saving active settings to %s failed: %s", self.path, err)
+                    raise web.HTTPInternalServerError(text=f"could not save: {err.strerror}") from None
+            if config["enabled"] != self.config["enabled"]:
+                log.info("active management %s", "on" if config["enabled"] else "off")
+            self.config = config
+        if config["enabled"]:
+            self.rearm()
+            self.wake.set()
+
+    async def run(self) -> None:
+        loop = asyncio.get_running_loop()
+        next_power, backoff = 0.0, POWER_EVERY
+        while True:
+            try:
+                if loop.time() >= next_power:
+                    await self._poll_power()
+                    next_power, backoff = loop.time() + POWER_EVERY, POWER_EVERY
+                if self.power == "on":
+                    await self._detect()
+            except (AdcpConnectionError, AdcpTimeoutError, OSError) as err:
+                self._unreachable(err)
+                next_power, backoff = loop.time() + backoff, min(backoff * 2, MAX_BACKOFF)
+            except AdcpError as err:
+                log.debug("active: check failed: %s", err)
+            delay = DETECT_EVERY if self.power == "on" else next_power - loop.time()
+            with contextlib.suppress(TimeoutError):
+                async with asyncio.timeout(max(delay, 0.0)):
+                    await self.wake.wait()
+            if self.wake.is_set():
+                self.wake.clear()
+                next_power = 0.0
+
+    async def _poll_power(self) -> None:
+        power = str(await self.app[PROJECTOR].power_status())
+        if self.reachable is False:
+            log.info("active: projector reachable again")
+        self.reachable = True
+        if power != self.power:
+            log.info("active: projector power %s", power)
+            self.power = power
+        if power != "on":
+            self._settle_off()
+
+    def _unreachable(self, err: Exception) -> None:
+        if self.reachable is not False:
+            if isinstance(err, AuthenticationError):
+                log.error("active: ADCP authentication failed: %s", err)
+            else:
+                log.info("active: projector unreachable (%s); checking less often", err)
+        self.reachable = False
+        self.power = None
+        self._settle_off()
+
+    def _settle_off(self) -> None:
+        self.reading = None
+        self._mismatch = False
+        self._candidate, self._seen = "off", SETTLE_READINGS
+        if self.state != "off":
+            self._change("off")
+
+    def _change(self, state: str) -> None:
+        log.info("active: picture %s (was %s)", state, self.state or "unknown")
+        self.state = state
+        self.armed = state in ("hdr", "sdr")
+
+    async def _detect(self) -> None:
+        if self.preset_lock.locked():
+            return
+        runs = self.preset_runs
+        projector = self.app[PROJECTOR]
+        if self.modes is None:
+            with contextlib.suppress(CommandError):
+                options = await projector.get_range("picture_mode")
+                self.modes = list(options) if isinstance(options, tuple) else None
+        reading = {
+            name: await _query(projector, name)
+            for name in ("signal", "picture_mode", "gamma_correction", "color_space")
+        }
+        if self.preset_lock.locked() or runs != self.preset_runs:
+            return  # a preset ran meanwhile; this reading may straddle its changes
+        state = _classify(reading)
+        self.reading = reading
+        mismatch = (state == "hdr" and reading["color_space"] != "bt2020") or (
+            state == "sdr" and reading["color_space"] == "bt2020"
+        )
+        if mismatch and not self._mismatch:
+            log.warning("active: color_space %s disagrees with gamma_correction %s; going by gamma",
+                        reading["color_space"], reading["gamma_correction"])
+        self._mismatch = mismatch
+        if asyncio.get_running_loop().time() < self._cooldown_until:
+            return
+        if state != self._candidate:
+            self._candidate, self._seen = state, 0
+        self._seen += 1
+        if self._seen < SETTLE_READINGS:
+            return
+        if state != self.state:
+            self._change(state)
+        if self.armed and state in ("hdr", "sdr"):
+            self.armed = False
+            if self.config["enabled"]:
+                await self._switch(state, reading["picture_mode"])
+
+    async def _switch(self, state: str, mode: str) -> None:
+        target = str(self.config[f"{state}_mode"])
+        reason = f"{state.upper()} picture"
+        if problems := self.problems():
+            skip = problems[0]
+        elif mode not in (self.config["hdr_mode"], self.config["sdr_mode"]):
+            skip = f"{mode} is not a managed picture mode; left alone"
+        elif mode == target:
+            skip = f"already in {target}"
+        else:
+            skip = None
+        if skip:
+            log.info("active: %s, picture mode %s: %s", reason, mode, skip)
+            self.last_skipped = {"time": _now(), "state": state, "mode": mode, "reason": skip}
+            return
+        loop = asyncio.get_running_loop()
+        async with self.preset_lock:
+            try:
+                await _apply_setting(self.app[PROJECTOR], loop.time() + SWITCH_WAIT, "picture_mode", target, None)
+                error = None
+            except CommandError as err:
+                error = str(err)
+            finally:
+                self._cooldown_until = loop.time() + COOLDOWN
+        self.last_action = {"time": _now(), "state": state, "from": mode, "to": target,
+                            "reason": reason, "ok": error is None, "error": error}
+        if error:
+            log.warning("active: %s: picture mode %s -> %s failed: %s", reason, mode, target, error)
+        else:
+            log.info("active: %s: picture mode %s -> %s", reason, mode, target)
+
+
+ACTIVE: web.AppKey[Active] = web.AppKey("active", Active)
+
+
+async def get_active(request: web.Request) -> web.Response:
+    return web.json_response(request.app[ACTIVE].snapshot())
+
+
+async def save_active(request: web.Request) -> web.Response:
+    """PUT /active with {"enabled": bool, "hdr_mode": ..., "sdr_mode": ...}."""
+    active = request.app[ACTIVE]
+    try:
+        config = _check_active(await request.json())
+    except ValueError as err:  # also a body that is not JSON
+        raise web.HTTPBadRequest(text=str(err)) from None
+    options = active.mode_options()
+    for key in ("hdr_mode", "sdr_mode"):
+        if options and config[key] not in options:
+            raise web.HTTPBadRequest(text=f"{config[key]} is not one of this projector's picture modes")
+    await active.update(config)
+    return web.json_response(active.snapshot())
+
+
+async def set_active(request: web.Request) -> web.Response:
+    """/active/on, /active/off: for a remote button."""
+    state = request.match_info["state"].lower()
+    if state not in ("on", "off"):
+        raise web.HTTPBadRequest(text="use on or off")
+    active = request.app[ACTIVE]
+    await active.update({**active.config, "enabled": state == "on"})
+    return _json(200, ok=True, active=state, saved=active.path is not None, warnings=active.problems())
+
+
+async def _start_active(app: web.Application) -> None:
+    app[ACTIVE].start()
+
+
+async def _stop_active(app: web.Application) -> None:
+    await app[ACTIVE].stop()
 
 
 async def ui_version(_: web.Request) -> web.Response:
@@ -622,6 +952,8 @@ async def status(request: web.Request) -> web.Response:
     projector = request.app[PROJECTOR]
     power: PowerStatus = await projector.power_status()
     body: dict[str, object] = {"ok": True, "power": str(power)}
+    # From active management's last settled reading: true, false, or null for off / no signal.
+    body["hdr"] = {"hdr": True, "sdr": False}.get(request.app[ACTIVE].state or "")
     if power is PowerStatus.ON:
         try:
             body["input"] = await projector.get_input()
@@ -671,6 +1003,8 @@ def build_app(
     presets: Presets | None = None,
     presets_path: str | None = None,
     auto_login: Networks = (),
+    active: ActiveConfig | None = None,
+    active_path: str | None = None,
 ) -> web.Application:
     if mac and not _MAC.match(mac):
         raise ValueError(f"invalid PROJECTOR_MAC: {mac!r}")
@@ -689,6 +1023,7 @@ def build_app(
     app[PRESETS_PATH] = presets_path
     app[PRESETS_LOCK] = asyncio.Lock()
     app[CAPS] = {}
+    app[ACTIVE] = Active(app, _check_active(active if active is not None else ACTIVE_DEFAULT), active_path)
     routes: list[tuple[str, Callable[[web.Request], Awaitable[web.Response]]]] = [
         ("/power/on", power_on),
         ("/power/off", power_off),
@@ -702,6 +1037,8 @@ def build_app(
         ("/preset/{name}", apply_preset),
         ("/preset/{name}/verify", verify_preset),
         ("/presets", list_presets),
+        ("/active", get_active),
+        ("/active/{state}", set_active),
         ("/caps", capabilities),
         ("/status", status),
         ("/healthz", healthz),
@@ -712,11 +1049,14 @@ def build_app(
     # Edits are PUT/DELETE only, so a stray GET (or a remote button) never changes them.
     app.router.add_route("PUT", "/presets/{name}", save_preset)
     app.router.add_route("DELETE", "/presets/{name}", delete_preset)
+    app.router.add_route("PUT", "/active", save_active)
     app.router.add_route("GET", "/ui", ui)
     app.router.add_route("GET", "/ui/session", ui_session)
     app.router.add_route("GET", "/ui/version", ui_version)
     app.router.add_route("POST", "/ui/login", ui_login)
     app.router.add_route("POST", "/ui/logout", ui_logout)
+    app.on_startup.append(_start_active)
+    app.on_cleanup.append(_stop_active)
     app.on_cleanup.append(_close)
     return app
 
@@ -729,16 +1069,30 @@ def _load_presets(path: str | None) -> Presets | None:
     return loaded
 
 
+def _load_active(path: str | None) -> ActiveConfig | None:
+    if not path or not os.path.exists(path):
+        return None
+    with open(path, encoding="utf-8") as fh:
+        loaded: ActiveConfig = json.load(fh)
+    return loaded
+
+
 def main() -> None:
     logging.basicConfig(level=os.environ.get("LOG_LEVEL", "INFO"))
+    presets_file = os.environ.get("PRESETS_FILE") or None
+    active_file = os.environ.get("ACTIVE_FILE") or (
+        str(Path(presets_file).with_name("active.json")) if presets_file else None
+    )
     app = build_app(
         os.environ["PROJECTOR_HOST"],
         os.environ.get("PROJECTOR_PASSWORD", "Projector"),
         os.environ.get("PROJECTOR_MAC") or None,
         os.environ.get("RELAY_TOKEN") or None,
-        presets=_load_presets(os.environ.get("PRESETS_FILE")),
-        presets_path=os.environ.get("PRESETS_FILE") or None,
+        presets=_load_presets(presets_file),
+        presets_path=presets_file,
         auto_login=parse_auto_login(os.environ.get("UI_AUTO_LOGIN")),
+        active=_load_active(active_file),
+        active_path=active_file,
     )
     web.run_app(
         app,
