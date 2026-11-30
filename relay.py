@@ -707,14 +707,39 @@ def _preset_mode(steps: list[Step] | None) -> str | None:
 
 
 def _check_active(config: object) -> ActiveConfig:
-    if not isinstance(config, dict) or config.keys() != ACTIVE_DEFAULT.keys():
-        raise ValueError('active settings: want {"enabled": ..., "hdr_preset": ..., "sdr_preset": ...}')
+    """Settings as {enabled, hdr_preset, sdr_preset, inputs}; inputs may be left out.
+
+    inputs maps an input to its own {hdr_preset, sdr_preset}, where null means the default
+    for that case. An input whose two fields are both null is dropped.
+    """
+    if not isinstance(config, dict) or not ACTIVE_DEFAULT.keys() <= config.keys() <= {*ACTIVE_DEFAULT, "inputs"}:
+        raise ValueError(
+            'active settings: want {"enabled": ..., "hdr_preset": ..., "sdr_preset": ..., "inputs": {...}}'
+        )
     if not isinstance(config["enabled"], bool):
         raise ValueError("active settings: enabled must be true or false")
     for key in ("hdr_preset", "sdr_preset"):
         if not isinstance(config[key], str) or not _IDENT.match(config[key]):
             raise ValueError(f"active settings: {key} must be a preset name")
-    return dict(config)
+    inputs = config.get("inputs", {})
+    if not isinstance(inputs, dict):
+        raise ValueError("active settings: inputs must be an object of input -> presets")
+    checked: dict[str, dict[str, str | None]] = {}
+    for terminal, pair in inputs.items():
+        if (
+            not _IDENT.match(str(terminal))
+            or not isinstance(pair, dict)
+            or pair.keys() != {"hdr_preset", "sdr_preset"}
+            or not all(v is None or (isinstance(v, str) and _IDENT.match(v)) for v in pair.values())
+        ):
+            raise ValueError(
+                f'active settings: inputs.{terminal}: want {{"hdr_preset": ..., "sdr_preset": ...}},'
+                " each a preset name or null"
+            )
+        if any(pair.values()):
+            checked[str(terminal)] = dict(pair)
+    return {"enabled": config["enabled"], "hdr_preset": config["hdr_preset"], "sdr_preset": config["sdr_preset"],
+            "inputs": checked}
 
 
 def _migrate_active(config: object, presets: Presets) -> object:
@@ -751,6 +776,7 @@ class Active:
         self._seen = 0
         self._cooldown_until = 0.0
         self._mismatch = False
+        self._input: str | None = None
         self._task: asyncio.Task[None] | None = None
 
     def start(self) -> None:
@@ -767,23 +793,49 @@ class Active:
         self.armed = True
         self._candidate, self._seen = None, 0
 
-    def preset_modes(self) -> dict[str, str | None]:
-        presets = self.app[PRESETS]
-        return {state: _preset_mode(presets.get(str(self.config[f"{state}_preset"]))) for state in ("hdr", "sdr")}
+    @property
+    def inputs(self) -> dict[str, dict[str, str | None]]:
+        return self.config["inputs"]  # type: ignore[return-value]
+
+    def input_options(self) -> list[str] | None:
+        cap = self.app[CAPS].get("input")
+        return (cap and cap.get("options")) or None  # type: ignore[return-value]
+
+    def pair(self, terminal: str | None) -> dict[str, str]:
+        """The presets in effect on an input: its own where set, the default pair otherwise."""
+        own = self.inputs.get(terminal or "", {})
+        return {state: str(own.get(f"{state}_preset") or self.config[f"{state}_preset"]) for state in ("hdr", "sdr")}
+
+    def pair_modes(self, pair: dict[str, str]) -> dict[str, str | None]:
+        return {state: _preset_mode(self.app[PRESETS].get(name)) for state, name in pair.items()}
+
+    def pair_problems(self, terminal: str | None, states: tuple[str, ...] = ("hdr", "sdr")) -> list[str]:
+        pair = self.pair(terminal)
+        modes = self.pair_modes(pair)
+        where = f" for {terminal}" if terminal in self.inputs else ""
+        problems = []
+        for state in states:
+            if pair[state] not in self.app[PRESETS]:
+                problems.append(f"The {state.upper()} preset {pair[state]}{where} no longer exists.")
+            elif modes[state] is None:
+                problems.append(f"The {state.upper()} preset {pair[state]}{where} does not set a picture mode.")
+        if modes["hdr"] and modes["hdr"] == modes["sdr"]:
+            problems.append(f"Both presets{where} select {modes['hdr']}, so there is nothing to switch.")
+        return problems
 
     def problems(self) -> list[str]:
-        presets = self.app[PRESETS]
-        modes = self.preset_modes()
-        problems = []
-        for state in ("hdr", "sdr"):
-            name = self.config[f"{state}_preset"]
-            if name not in presets:
-                problems.append(f"The {state.upper()} preset {name} no longer exists.")
-            elif modes[state] is None:
-                problems.append(f"The {state.upper()} preset {name} does not set a picture mode.")
-        if modes["hdr"] and modes["hdr"] == modes["sdr"]:
-            problems.append(f"Both presets select {modes['hdr']}, so there is nothing to switch.")
+        problems = self.pair_problems(None)
+        options = self.input_options()
+        for terminal, own in self.inputs.items():
+            # The default pair's own problems are reported once, above.
+            problems += self.pair_problems(terminal, tuple(s for s in ("hdr", "sdr") if own[f"{s}_preset"]))
+            if options and terminal not in options:
+                problems.append(f"Presets are set for input {terminal}, which this projector does not have.")
         return problems
+
+    def current_input(self) -> str | None:
+        terminal = self.reading and self.reading["input"]
+        return None if not terminal or terminal.startswith("err_") else terminal
 
     def snapshot(self) -> dict[str, object]:
         warnings = self.problems()
@@ -793,10 +845,17 @@ class Active:
                 f"{'HDR' if self.state == 'hdr' else 'SDR'} picture; going by Gamma Correction."
             )
         mode = self.reading and self.reading["picture_mode"]
+        terminal = self.current_input()
+        pair = self.pair(terminal)
         return {
             "ok": True,
             **self.config,
-            "preset_modes": self.preset_modes(),
+            "preset_modes": self.pair_modes(self.pair(None)),
+            "input": terminal,
+            "effective": {
+                "input": terminal, "hdr_preset": pair["hdr"], "sdr_preset": pair["sdr"],
+                "preset_modes": self.pair_modes(pair),
+            },
             "saved": self.path is not None,
             "state": self.state,
             "power": self.power,
@@ -886,12 +945,18 @@ class Active:
         projector = self.app[PROJECTOR]
         reading = {
             name: await _query(projector, name)
-            for name in ("signal", "picture_mode", "gamma_correction", "color_space")
+            for name in ("signal", "input", "picture_mode", "gamma_correction", "color_space")
         }
         if self.preset_lock.locked() or runs != self.preset_runs:
             return  # a preset ran meanwhile; this reading may straddle its changes
         state = _classify(reading)
         self.reading = reading
+        terminal = self.current_input()
+        if terminal and terminal != self._input:
+            if self._input:
+                log.info("active: input %s (was %s)", terminal, self._input)
+                self.rearm()
+            self._input = terminal
         mismatch = (state == "hdr" and reading["color_space"] != "bt2020") or (
             state == "sdr" and reading["color_space"] == "bt2020"
         )
@@ -911,13 +976,14 @@ class Active:
         if self.armed and state in ("hdr", "sdr"):
             self.armed = False
             if self.config["enabled"]:
-                await self._switch(state, reading["picture_mode"])
+                await self._switch(state, reading["picture_mode"], terminal)
 
-    async def _switch(self, state: str, mode: str) -> None:
-        name = str(self.config[f"{state}_preset"])
-        modes = self.preset_modes()
-        reason = f"{state.upper()} picture"
-        if problems := self.problems():
+    async def _switch(self, state: str, mode: str, terminal: str | None) -> None:
+        pair = self.pair(terminal)
+        name = pair[state]
+        modes = self.pair_modes(pair)
+        reason = f"{state.upper()} picture" + (f" on {terminal}" if terminal in self.inputs else "")
+        if problems := self.pair_problems(terminal):
             skip = problems[0]
         elif mode not in modes.values():
             skip = f"{mode} is not one of the two presets' picture modes; left alone"
@@ -939,7 +1005,8 @@ class Active:
                 self._cooldown_until = loop.time() + COOLDOWN
         await _record_preset(self.app, name, "active management")
         failed = [str(r["command"]) for r in run["steps"] if not r["ok"]]  # type: ignore[attr-defined]
-        self.last_action = {"time": _now(), "state": state, "preset": name, "from": mode, "to": modes[state],
+        self.last_action = {"time": _now(), "state": state, "input": terminal, "preset": name, "from": mode,
+                            "to": modes[state],
                             "reason": reason, "ok": run["ok"], "failed": failed, "summary": run["summary"],
                             "warnings": run["warnings"]}
         log.info("active: %s: ran preset %s (picture mode %s -> %s): %s", reason, name, mode, modes[state],
@@ -956,15 +1023,21 @@ async def get_active(request: web.Request) -> web.Response:
 
 
 async def save_active(request: web.Request) -> web.Response:
-    """PUT /active with {"enabled": bool, "hdr_preset": ..., "sdr_preset": ...}."""
+    """PUT /active with {"enabled": bool, "hdr_preset": ..., "sdr_preset": ..., "inputs": {...}}."""
     active = request.app[ACTIVE]
     try:
         config = _check_active(await request.json())
     except ValueError as err:  # also a body that is not JSON
         raise web.HTTPBadRequest(text=str(err)) from None
-    for key in ("hdr_preset", "sdr_preset"):
-        if config[key] not in request.app[PRESETS]:
-            raise web.HTTPBadRequest(text=f"no preset {config[key]!r}")
+    inputs: dict[str, dict[str, str | None]] = config["inputs"]  # type: ignore[assignment]
+    options = active.input_options()
+    names = [config["hdr_preset"], config["sdr_preset"], *(n for pair in inputs.values() for n in pair.values() if n)]
+    for name in names:
+        if name not in request.app[PRESETS]:
+            raise web.HTTPBadRequest(text=f"no preset {name!r}")
+    for terminal in inputs:
+        if options and terminal not in options:
+            raise web.HTTPBadRequest(text=f"this projector has no input {terminal!r}")
     await active.update(config)
     return web.json_response(active.snapshot())
 
