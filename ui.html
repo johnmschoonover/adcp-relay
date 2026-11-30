@@ -158,10 +158,18 @@ dialog::backdrop { background: rgb(0 0 0 / .45); }
 .feature summary::-webkit-details-marker { display: none; }
 .feature summary::before { content: ""; width: 7px; height: 7px; border-right: 2px solid var(--muted); border-bottom: 2px solid var(--muted);
   transform: rotate(-45deg); transition: transform .15s; margin: 0 2px; }
-.feature[open] summary::before { transform: rotate(45deg); }
+.feature[open] > summary::before, .subfeature[open] > summary::before { transform: rotate(45deg); }
 .feature summary:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 4px; }
 .feature-title { font-weight: 600; flex: 1 1 auto; }
 .feature-toggle { border-top: 1px solid var(--line); padding-top: 10px; }
+.subfeature { margin: 0 0 12px; border-top: 1px solid var(--line); }
+.subfeature > summary { font-size: 14px; font-weight: 600; padding: 8px 0; }
+.inputpairs { display: grid; grid-template-columns: max-content 1fr 1fr; gap: 6px 10px; align-items: center; }
+.inputpairs .head { font-size: 12px; font-weight: 600; color: var(--muted); }
+.inputpairs .name { font-weight: 600; font-size: 14px; white-space: nowrap; }
+.inputpairs .head.name { font-size: 12px; }
+.inputpairs select { width: 100%; }
+.inputpairs .name .pill { margin-left: 6px; font-weight: 500; font-size: 12px; }
 @media (prefers-reduced-motion: reduce) { .feature summary::before { transition: none; } }
 .facts { display: grid; grid-template-columns: max-content 1fr; gap: 8px 16px; margin: 14px 0 6px; align-items: center; }
 .facts dt { color: var(--muted); font-size: 14px; display: flex; align-items: center; gap: 6px; }
@@ -179,6 +187,9 @@ button.info { padding: 0 7px; min-width: 0; font-size: 12px; font-weight: 700; l
 @media (max-width: 560px) {
   .facts { grid-template-columns: 1fr; gap: 2px 0; }
   .facts dd { margin-bottom: 8px; }
+  .inputpairs { grid-template-columns: 1fr 1fr; }
+  .inputpairs .name { grid-column: 1 / -1; margin-top: 6px; }
+  .inputpairs .head.name { display: none; }
   #settingsRows td.now { white-space: normal; font-size: 12px; }
   #settings td select { max-width: 112px; }
   #settings td input[type=number] { width: 72px; }
@@ -270,6 +281,11 @@ button.info { padding: 0 7px; min-width: 0; font-size: 12px; font-weight: 700; l
       <label>When HDR is detected<select id="hdrPreset" disabled></select></label>
       <label>When HDR is not detected<select id="sdrPreset" disabled></select></label>
     </div>
+    <details class="subfeature" id="inputFeature">
+      <summary>Per-input presets <span class="muted" id="inputCount"></span></summary>
+      <p class="muted">For an input that needs its own presets. "Default" uses the pair above.</p>
+      <div class="inputpairs" id="inputRows"></div>
+    </details>
     <div class="row">
       <button class="primary" id="activeSave" type="button" disabled>Save</button>
       <span class="dirty" id="activeDirty"></span>
@@ -1076,7 +1092,7 @@ $("viewActive").onclick = () => showView("active");
 // -- active management ----------------------------------------------------------------------
 
 let active = null;      // last GET /active
-let activeForm = null;  // {enabled, hdr_preset, sdr_preset} as edited here
+let activeForm = null;  // {enabled, hdr_preset, sdr_preset, inputs} as edited here
 let activeBusy = false;
 const DETECTED = { hdr: ["Yes", "yes"], sdr: ["No", "no"], no_signal: ["No signal", ""], off: ["Projector off", ""] };
 const MODE_LABELS = {
@@ -1084,36 +1100,84 @@ const MODE_LABELS = {
   brt_cinema: "Bright Cinema", brt_tv: "Bright TV", user: "User", game: "Game",
 };
 const modeLabel = m => MODE_LABELS[m] || m;
-const activeSaved = () => active && { enabled: active.enabled, hdr_preset: active.hdr_preset, sdr_preset: active.sdr_preset };
-const activeDirty = () => !!activeForm && JSON.stringify(activeForm) !== JSON.stringify(activeSaved());
-const formKey = a => JSON.stringify([a.enabled, a.hdr_preset, a.sdr_preset]);
+// Per-input overrides with nothing set are dropped, and inputs sorted, so equal settings compare equal.
+const tidyInputs = inputs => Object.fromEntries(Object.keys(inputs).sort()
+  .filter(i => inputs[i].hdr_preset || inputs[i].sdr_preset)
+  .map(i => [i, { hdr_preset: inputs[i].hdr_preset || null, sdr_preset: inputs[i].sdr_preset || null }]));
+const activeSaved = () => active && {
+  enabled: active.enabled, hdr_preset: active.hdr_preset, sdr_preset: active.sdr_preset, inputs: tidyInputs(active.inputs),
+};
+const activeDirty = () => !!activeForm &&
+  JSON.stringify({ ...activeForm, inputs: tidyInputs(activeForm.inputs) }) !== JSON.stringify(activeSaved());
+const formKey = a => JSON.stringify([a.enabled, a.hdr_preset, a.sdr_preset, tidyInputs(a.inputs)]);
+const inputName = i => SUFFIXES[i] || i;
 const presetMode = name => (saved[name] || []).filter(s => s[0] === "picture_mode").map(s => s[1]).pop();
 const when = t => new Date(t).toLocaleString([], { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit", second: "2-digit" });
 
-function fillPresets(sel, value) {
+// With fallback set, the first option is "Default (<fallback>)" and stands for null.
+function fillPresets(sel, value, fallback) {
   const names = Object.keys(saved);
-  const list = names.includes(value) ? names : [value, ...names];
-  sel.replaceChildren(...list.map(n => {
-    const mode = presetMode(n);
-    const note = !saved[n] ? "missing" : mode ? modeLabel(mode) : "no picture mode";
-    return el("option", { value: n, selected: n === value, textContent: n + " (" + note + ")" });
-  }));
+  const list = !value || names.includes(value) ? names : [value, ...names];
+  sel.replaceChildren(
+    ...(fallback ? [el("option", { value: "", selected: !value, textContent: "Default (" + fallback + ")" })] : []),
+    ...list.map(n => {
+      const mode = presetMode(n);
+      const note = !saved[n] ? "missing" : mode ? modeLabel(mode) : "no picture mode";
+      return el("option", { value: n, selected: n === value, textContent: n + " (" + note + ")" });
+    }));
+}
+
+function renderInputs() {
+  const inputs = capFor("input").options || [...new Set([...Object.keys(activeForm.inputs), active.input].filter(Boolean))];
+  const extra = Object.keys(activeForm.inputs).filter(i => !inputs.includes(i));
+  const cells = [el("span", { className: "head name", textContent: "Input" }),
+    el("span", { className: "head", textContent: "When HDR is detected" }),
+    el("span", { className: "head", textContent: "When HDR is not detected" })];
+  for (const input of [...inputs, ...extra]) {
+    const own = activeForm.inputs[input] || { hdr_preset: null, sdr_preset: null };
+    const name = el("span", { className: "name", textContent: inputName(input) });
+    name.dataset.input = input;
+    cells.push(name);
+    for (const state of ["hdr", "sdr"]) {
+      const sel = el("select");
+      sel.setAttribute("aria-label", inputName(input) + ": " + (state === "hdr" ? "when HDR is detected" : "when HDR is not detected"));
+      fillPresets(sel, own[state + "_preset"], activeForm[state + "_preset"]);
+      sel.onchange = () => {
+        own[state + "_preset"] = sel.value || null;
+        activeForm.inputs[input] = own;
+        updateActiveDirty();
+      };
+      cells.push(sel);
+    }
+  }
+  $("inputRows").replaceChildren(...cells);
+  markInput();
+}
+
+function markInput() {
+  for (const n of $("inputRows").querySelectorAll(".name[data-input]")) {
+    n.replaceChildren(inputName(n.dataset.input), ...(active && n.dataset.input === active.input
+      ? [el("span", { className: "pill on", textContent: "current" })] : []));
+  }
 }
 
 function updateActiveDirty() {
   const dirty = activeDirty();
+  const overrides = activeForm ? Object.keys(tidyInputs(activeForm.inputs)).length : 0;
+  $("inputCount").textContent = overrides ? "(" + overrides + " set)" : "(none)";
   $("activeDirty").textContent = dirty ? "unsaved changes" : "";
   $("activeSave").disabled = !dirty;
 }
 
 function renderActive() {
   if (!active) return;
-  if (!activeDirty()) activeForm = activeSaved();
+  if (!activeDirty()) activeForm = structuredClone(activeSaved());
   $("activeEnabled").checked = activeForm.enabled;
   $("activeEnabledText").textContent = activeForm.enabled ? "On" : "Off";
   fillPresets($("hdrPreset"), activeForm.hdr_preset);
   fillPresets($("sdrPreset"), activeForm.sdr_preset);
   $("activeEnabled").disabled = $("hdrPreset").disabled = $("sdrPreset").disabled = false;
+  renderInputs();
   updateActiveDirty();
 }
 
@@ -1126,14 +1190,16 @@ function showActive(a) {
   const [text, kind] = DETECTED[a.state] || ["Checking…", ""];
   $("detectState").textContent = text;
   $("detectState").className = "pill detect " + kind;
-  const managed = Object.values(a.preset_modes).includes(a.picture_mode);
+  const managed = Object.values(a.effective.preset_modes).includes(a.picture_mode);
+  markInput();
   $("activeMode").textContent = a.picture_mode
     ? modeLabel(a.picture_mode) + (managed ? "" : " (not one of the two presets' modes; left alone)") : "—";
   const c = a.checks;
   $("activeChecks").textContent = a.reachable === false ? "Projector not reachable; checking less often."
     : !c ? "—"
     : "Gamma Correction " + (c.gamma_correction === "err_inactive" ? "greyed out" : c.gamma_correction) +
-      " · Color Space " + c.color_space + " · Signal " + c.signal;
+      " · Color Space " + c.color_space + " · Signal " + c.signal + (a.input ? " · " + inputName(a.input) : "") +
+      (a.input in a.inputs ? " (presets " + a.effective.hdr_preset + " / " + a.effective.sdr_preset + ")" : "");
   const warnings = [...a.warnings];
   if (!a.saved) warnings.push("PRESETS_FILE (or ACTIVE_FILE) is not set on the relay, so these settings can't be saved; they last until the relay restarts.");
   $("activeWarnings").replaceChildren(...warnings.map(w => el("li", { textContent: w })));
@@ -1169,8 +1235,8 @@ $("activeEnabled").onchange = () => {
   $("activeEnabledText").textContent = activeForm.enabled ? "On" : "Off";
   updateActiveDirty();
 };
-$("hdrPreset").onchange = () => { activeForm.hdr_preset = $("hdrPreset").value; updateActiveDirty(); };
-$("sdrPreset").onchange = () => { activeForm.sdr_preset = $("sdrPreset").value; updateActiveDirty(); };
+$("hdrPreset").onchange = () => { activeForm.hdr_preset = $("hdrPreset").value; renderInputs(); updateActiveDirty(); };
+$("sdrPreset").onchange = () => { activeForm.sdr_preset = $("sdrPreset").value; renderInputs(); updateActiveDirty(); };
 $("detectInfo").onclick = () => {
   const open = $("detectHelp").hidden;
   $("detectHelp").hidden = !open;
@@ -1180,9 +1246,10 @@ $("activeSave").onclick = async () => {
   $("activeSave").disabled = true;
   try {
     active = await api("/active", {
-      method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify(activeForm),
+      method: "PUT", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ ...activeForm, inputs: tidyInputs(activeForm.inputs) }),
     });
-    activeForm = activeSaved();
+    activeForm = structuredClone(activeSaved());
     say("activeMsg", active.saved ? "Saved." : "Applied until the relay restarts.", "ok");
     showActive(active);
     renderActive();
@@ -1216,6 +1283,7 @@ async function load() {
     presetCommands = c.preset_commands;
     if (editable) say("presetsMsg", "");
     renderCurrent();
+    renderActive();  // the per-input rows list the projector's inputs
   } catch (e) {
     say("presetsMsg", "Could not read projector options: " + e.message, "bad");
   }
