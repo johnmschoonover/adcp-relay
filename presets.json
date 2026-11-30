@@ -1,4 +1,14 @@
 {
+  "hdr": [
+    {"command": "picture_mode", "value": "cinema_film1"},
+    {"command": "input_lag_red", "value": "off"},
+    {"command": "hdr", "value": "auto"}
+  ],
+  "sdr": [
+    {"command": "picture_mode", "value": "cinema_film2"},
+    {"command": "input_lag_red", "value": "off"},
+    {"command": "hdr", "value": "auto"}
+  ],
   "game": [
     {"command": "picture_mode", "value": "game"},
     {"command": "input_lag_red", "value": "off"},
@@ -8,16 +18,5 @@
     {"command": "mnr", "value": "off"},
     {"command": "hdr", "value": "auto"},
     {"command": "input_lag_red", "value": "on"}
-  ],
-  "movie": [
-    {"command": "picture_mode", "value": "reference"},
-    {"command": "input_lag_red", "value": "off"},
-    {"command": "hdr", "value": "auto"}
-  ],
-  "sports": [
-    {"command": "picture_mode", "value": "tv"},
-    {"command": "input_lag_red", "value": "off"},
-    {"command": "motionflow", "value": "smooth_low"},
-    {"command": "hdr", "value": "auto"}
   ]
 }

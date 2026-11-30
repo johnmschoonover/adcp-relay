@@ -14,8 +14,8 @@ Every control endpoint accepts GET or POST so any remote or script can use eithe
     /preset/<name>/verify    apply, reading every setting back after it is set and again at the end
     /presets                 list the configured presets
     PUT/DELETE /presets/<name>  save (JSON {"steps": [...]}) or remove a preset in PRESETS_FILE
-    /active                  active management: HDR/SDR detection and its picture-mode switching
-    PUT /active              save {"enabled": bool, "hdr_mode": ..., "sdr_mode": ...}
+    /active                  active management: HDR/SDR detection and the presets it runs
+    PUT /active              save {"enabled": bool, "hdr_preset": ..., "sdr_preset": ...}
     /active/<on|off>         turn active management on or off
     /ui                      browser page for status and preset editing (no token to load it)
     /ui/login /ui/logout /ui/session   browser sign-in: the token once, then an HttpOnly cookie
@@ -106,10 +106,21 @@ PRESET_COMMANDS = frozenset({
 })
 
 # Each preset is an ordered list of steps, applied in order. Order matters: input lag
-# reduction greys out Motionflow and Reality Creation on Sony units, so those are set
-# first. Override with PRESETS_FILE (same JSON shape). Option names are this unit's;
-# confirm them against /caps.
+# reduction greys out Motionflow and Reality Creation on Sony units, so game turns it off
+# before setting those and back on last. Override with PRESETS_FILE (same JSON shape).
+# Option names are this unit's; confirm them against /caps. Active management switches
+# between hdr and sdr by default.
 DEFAULT_PRESETS: Presets = {
+    "hdr": [
+        {"command": "picture_mode", "value": "cinema_film1"},
+        {"command": "input_lag_red", "value": "off"},
+        {"command": "hdr", "value": "auto"},
+    ],
+    "sdr": [
+        {"command": "picture_mode", "value": "cinema_film2"},
+        {"command": "input_lag_red", "value": "off"},
+        {"command": "hdr", "value": "auto"},
+    ],
     "game": [
         {"command": "picture_mode", "value": "game"},
         {"command": "input_lag_red", "value": "off"},
@@ -120,22 +131,11 @@ DEFAULT_PRESETS: Presets = {
         {"command": "hdr", "value": "auto"},
         {"command": "input_lag_red", "value": "on"},
     ],
-    "movie": [
-        {"command": "picture_mode", "value": "reference"},
-        {"command": "input_lag_red", "value": "off"},
-        {"command": "hdr", "value": "auto"},
-    ],
-    "sports": [
-        {"command": "picture_mode", "value": "tv"},
-        {"command": "input_lag_red", "value": "off"},
-        {"command": "motionflow", "value": "smooth_low"},
-        {"command": "hdr", "value": "auto"},
-    ],
 }
 STEP_KEYS = frozenset({"command", "value", "suffix"})
 
 type ActiveConfig = dict[str, object]
-ACTIVE_DEFAULT: ActiveConfig = {"enabled": False, "hdr_mode": "cinema_film1", "sdr_mode": "cinema_film2"}
+ACTIVE_DEFAULT: ActiveConfig = {"enabled": False, "hdr_preset": "hdr", "sdr_preset": "sdr"}
 POWER_EVERY = 15.0
 DETECT_EVERY = 4.0
 MAX_BACKOFF = 120.0
@@ -448,14 +448,22 @@ async def _run_preset(request: web.Request, verify: bool) -> web.Response:
     async with active.preset_lock:
         active.preset_runs += 1
         try:
-            return await _run_steps(request.app[PROJECTOR], name, steps, _wait_deadline(request), verify)
+            results = await _run_steps(request.app[PROJECTOR], name, steps, _wait_deadline(request), verify)
         finally:
             active.rearm()
+    if verify:
+        ok = all(
+            r["ok"] and r["now"]["confirmed"] and (r["final"].get("overridden") or r["final"]["confirmed"])  # type: ignore[index,union-attr]
+            for r in results
+        )
+        return _json(200, ok=ok, preset=name, verified=True, steps=results)
+    ok = all(r["ok"] for r in results)
+    return _json(200 if ok else 502, ok=ok, preset=name, steps=results)
 
 
 async def _run_steps(
     projector: Projector, name: str, steps: list[Step], deadline: float, verify: bool
-) -> web.Response:
+) -> list[dict[str, object]]:
     """Apply each step in order, all sharing one ?wait= window.
 
     A step that fails is reported and the rest still run, so one setting the unit
@@ -491,13 +499,7 @@ async def _run_steps(
                 continue
             final = await _read_back(projector, str(entry["command"]), entry["suffix"])  # type: ignore[arg-type]
             entry["final"] = {**final, "confirmed": "error" not in final and _same(final["value"], entry["value"])}
-        ok = all(
-            r["ok"] and r["now"]["confirmed"] and (r["final"].get("overridden") or r["final"]["confirmed"])  # type: ignore[index,union-attr]
-            for r in results
-        )
-        return _json(200, ok=ok, preset=name, verified=True, steps=results)
-    ok = all(r["ok"] for r in results)
-    return _json(200 if ok else 502, ok=ok, preset=name, steps=results)
+    return results
 
 
 async def apply_preset(request: web.Request) -> web.Response:
@@ -630,19 +632,37 @@ def _classify(reading: dict[str, str]) -> str:
     return "no_signal" if gamma.startswith("err_") else "sdr"
 
 
+def _preset_mode(steps: list[Step] | None) -> str | None:
+    """The picture mode a preset leaves the projector in, if it selects one."""
+    modes = [s["value"] for s in steps or () if s["command"] == "picture_mode"]
+    return modes[-1].lower() if modes else None
+
+
 def _check_active(config: object) -> ActiveConfig:
     if not isinstance(config, dict) or config.keys() != ACTIVE_DEFAULT.keys():
-        raise ValueError('active settings: want {"enabled": ..., "hdr_mode": ..., "sdr_mode": ...}')
+        raise ValueError('active settings: want {"enabled": ..., "hdr_preset": ..., "sdr_preset": ...}')
     if not isinstance(config["enabled"], bool):
         raise ValueError("active settings: enabled must be true or false")
-    for key in ("hdr_mode", "sdr_mode"):
+    for key in ("hdr_preset", "sdr_preset"):
         if not isinstance(config[key], str) or not _IDENT.match(config[key]):
-            raise ValueError(f"active settings: {key} must be a picture mode name")
+            raise ValueError(f"active settings: {key} must be a preset name")
     return dict(config)
 
 
+def _migrate_active(config: object, presets: Presets) -> object:
+    """Read settings saved when active management chose picture modes rather than presets."""
+    if not isinstance(config, dict) or config.keys() != {"enabled", "hdr_mode", "sdr_mode"}:
+        return config
+    migrated: ActiveConfig = {"enabled": config["enabled"]}
+    for state in ("hdr", "sdr"):
+        matches = [name for name, steps in presets.items() if _preset_mode(steps) == config[f"{state}_mode"]]
+        migrated[f"{state}_preset"] = matches[0] if len(matches) == 1 else ACTIVE_DEFAULT[f"{state}_preset"]
+    log.info("active settings %s are in the old format; using %s until the next save", config, migrated)
+    return migrated
+
+
 class Active:
-    """Background watcher that switches picture mode between HDR and SDR pictures."""
+    """Background watcher that runs a preset when the picture changes between HDR and SDR."""
 
     def __init__(self, app: web.Application, config: ActiveConfig, path: str | None) -> None:
         self.app = app
@@ -652,7 +672,6 @@ class Active:
         self.preset_runs = 0
         self.save_lock = asyncio.Lock()
         self.wake = asyncio.Event()
-        self.modes: list[str] | None = None
         self.power: str | None = None
         self.reachable: bool | None = None
         self.reading: dict[str, str] | None = None
@@ -680,19 +699,22 @@ class Active:
         self.armed = True
         self._candidate, self._seen = None, 0
 
-    def mode_options(self) -> list[str] | None:
-        cap = self.app[CAPS].get("picture_mode")
-        return (cap and cap.get("options")) or self.modes  # type: ignore[return-value]
+    def preset_modes(self) -> dict[str, str | None]:
+        presets = self.app[PRESETS]
+        return {state: _preset_mode(presets.get(str(self.config[f"{state}_preset"]))) for state in ("hdr", "sdr")}
 
     def problems(self) -> list[str]:
-        hdr, sdr = self.config["hdr_mode"], self.config["sdr_mode"]
+        presets = self.app[PRESETS]
+        modes = self.preset_modes()
         problems = []
-        if hdr == sdr:
-            problems.append(f"Both cases use {hdr}, so there is nothing to switch.")
-        options = self.mode_options()
-        for mode in dict.fromkeys((hdr, sdr)):
-            if options and mode not in options:
-                problems.append(f"{mode} is not a picture mode this projector offers.")
+        for state in ("hdr", "sdr"):
+            name = self.config[f"{state}_preset"]
+            if name not in presets:
+                problems.append(f"The {state.upper()} preset {name} no longer exists.")
+            elif modes[state] is None:
+                problems.append(f"The {state.upper()} preset {name} does not set a picture mode.")
+        if modes["hdr"] and modes["hdr"] == modes["sdr"]:
+            problems.append(f"Both presets select {modes['hdr']}, so there is nothing to switch.")
         return problems
 
     def snapshot(self) -> dict[str, object]:
@@ -706,13 +728,13 @@ class Active:
         return {
             "ok": True,
             **self.config,
+            "preset_modes": self.preset_modes(),
             "saved": self.path is not None,
             "state": self.state,
             "power": self.power,
             "reachable": self.reachable,
             "picture_mode": None if not mode or mode.startswith("err_") else mode,
             "checks": self.reading,
-            "modes": self.mode_options(),
             "warnings": warnings,
             "last_action": self.last_action,
             "last_skipped": self.last_skipped,
@@ -794,10 +816,6 @@ class Active:
             return
         runs = self.preset_runs
         projector = self.app[PROJECTOR]
-        if self.modes is None:
-            with contextlib.suppress(CommandError):
-                options = await projector.get_range("picture_mode")
-                self.modes = list(options) if isinstance(options, tuple) else None
         reading = {
             name: await _query(projector, name)
             for name in ("signal", "picture_mode", "gamma_correction", "color_space")
@@ -828,14 +846,15 @@ class Active:
                 await self._switch(state, reading["picture_mode"])
 
     async def _switch(self, state: str, mode: str) -> None:
-        target = str(self.config[f"{state}_mode"])
+        name = str(self.config[f"{state}_preset"])
+        modes = self.preset_modes()
         reason = f"{state.upper()} picture"
         if problems := self.problems():
             skip = problems[0]
-        elif mode not in (self.config["hdr_mode"], self.config["sdr_mode"]):
-            skip = f"{mode} is not a managed picture mode; left alone"
-        elif mode == target:
-            skip = f"already in {target}"
+        elif mode not in modes.values():
+            skip = f"{mode} is not one of the two presets' picture modes; left alone"
+        elif mode == modes[state]:
+            skip = f"already in {mode}, the {name} preset's picture mode"
         else:
             skip = None
         if skip:
@@ -843,22 +862,22 @@ class Active:
             self.last_skipped = {"time": _now(), "state": state, "mode": mode, "reason": skip}
             return
         loop = asyncio.get_running_loop()
+        # Not rearm(): the cooldown, not a fresh check, follows the watcher's own preset run.
         async with self.preset_lock:
+            self.preset_runs += 1
             try:
-                await _apply_setting(self.app[PROJECTOR], loop.time() + SWITCH_WAIT, "picture_mode", target, None)
-                error = None
-            except CommandError as err:
-                error = str(err)
+                results = await _run_steps(
+                    self.app[PROJECTOR], name, self.app[PRESETS][name], loop.time() + SWITCH_WAIT, verify=False
+                )
             finally:
                 self._cooldown_until = loop.time() + COOLDOWN
-        self.last_action = {"time": _now(), "state": state, "from": mode, "to": target,
-                            "reason": reason, "ok": error is None, "error": error}
-        if error:
-            log.warning("active: %s: picture mode %s -> %s failed: %s", reason, mode, target, error)
-        else:
-            log.info("active: %s: picture mode %s -> %s", reason, mode, target)
-            if self.reading:
-                self.reading["picture_mode"] = target
+        failed = [str(r["command"]) for r in results if not r["ok"]]
+        self.last_action = {"time": _now(), "state": state, "preset": name, "from": mode, "to": modes[state],
+                            "reason": reason, "ok": not failed, "failed": failed}
+        log.info("active: %s: ran preset %s (picture mode %s -> %s)%s", reason, name, mode, modes[state],
+                 f"; refused: {', '.join(failed)}" if failed else "")
+        if self.reading:
+            self.reading["picture_mode"] = str(modes[state])
 
 
 ACTIVE: web.AppKey[Active] = web.AppKey("active", Active)
@@ -869,16 +888,15 @@ async def get_active(request: web.Request) -> web.Response:
 
 
 async def save_active(request: web.Request) -> web.Response:
-    """PUT /active with {"enabled": bool, "hdr_mode": ..., "sdr_mode": ...}."""
+    """PUT /active with {"enabled": bool, "hdr_preset": ..., "sdr_preset": ...}."""
     active = request.app[ACTIVE]
     try:
         config = _check_active(await request.json())
     except ValueError as err:  # also a body that is not JSON
         raise web.HTTPBadRequest(text=str(err)) from None
-    options = active.mode_options()
-    for key in ("hdr_mode", "sdr_mode"):
-        if options and config[key] not in options:
-            raise web.HTTPBadRequest(text=f"{config[key]} is not one of this projector's picture modes")
+    for key in ("hdr_preset", "sdr_preset"):
+        if config[key] not in request.app[PRESETS]:
+            raise web.HTTPBadRequest(text=f"no preset {config[key]!r}")
     await active.update(config)
     return web.json_response(active.snapshot())
 
@@ -1026,7 +1044,8 @@ def build_app(
     app[PRESETS_PATH] = presets_path
     app[PRESETS_LOCK] = asyncio.Lock()
     app[CAPS] = {}
-    app[ACTIVE] = Active(app, _check_active(active if active is not None else ACTIVE_DEFAULT), active_path)
+    config = _migrate_active(active if active is not None else ACTIVE_DEFAULT, app[PRESETS])
+    app[ACTIVE] = Active(app, _check_active(config), active_path)
     routes: list[tuple[str, Callable[[web.Request], Awaitable[web.Response]]]] = [
         ("/power/on", power_on),
         ("/power/off", power_off),
