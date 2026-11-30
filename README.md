@@ -72,8 +72,12 @@ useradd --system --home /opt/adcp-relay --shell /usr/sbin/nologin adcp
 mkdir -p /opt/adcp-relay
 cp relay.py ui.html /opt/adcp-relay/
 python3 -m venv /opt/adcp-relay/.venv
-/opt/adcp-relay/.venv/bin/pip install aiohttp pyadcp
+/opt/adcp-relay/.venv/bin/pip install 'aiohttp>=3.14,<4' pyadcp==1.0.0
 ```
+
+`pyproject.toml` and `uv.lock` pin the exact versions CI tests with; with
+[uv](https://docs.astral.sh/uv/) you can install those instead
+(`uv sync --no-dev` in a checkout of this repository).
 
 Create `/etc/adcp-relay.env`, readable only by root:
 
@@ -498,8 +502,9 @@ preset cannot cut the relay off from the projector.
 
 **Project**
 
-- **No automated tests in this repository.** Changes were checked against the
-  fake projector in pyadcp's test suite and on one real VPL-VW295ES.
+- **Tests run against a fake projector**, a copy of the one in pyadcp's test
+  suite extended with the VW295ES's HDR behaviour. The web page has no automated
+  tests, and only one real VPL-VW295ES has been checked.
 
 **Active management**
 
@@ -525,6 +530,19 @@ preset cannot cut the relay off from the projector.
 | `relay.py` | The relay: HTTP routes, presets, active management, web-page sign-in. |
 | `ui.html` | The web page, served at `/ui`. |
 | `presets.json` | Example presets (`hdr`, `sdr`, `game`), the same as the built-in ones. |
+| `pyproject.toml`, `uv.lock` | Dependencies and the exact versions tested. |
+| `tests/` | Tests against a fake projector (`fake_projector.py`, `hdrfake.py`). |
+| `.github/workflows/ci.yml` | Runs the tests on Python 3.12–3.14 for pushes to `main` and every pull request. |
+
+## Development
+
+```sh
+uv sync          # creates .venv with the locked dependencies
+uv run pytest    # the tests need no projector
+```
+
+`main` is protected: changes go through a pull request, which needs CI to pass
+and is squash-merged.
 
 ## Not affiliated
 

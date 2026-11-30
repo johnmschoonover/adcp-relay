@@ -1,0 +1,26 @@
+[project]
+name = "adcp-relay"
+version = "0.1.0"
+description = "HTTP relay from remotes and scripts to a Sony projector over ADCP"
+readme = "README.md"
+license = "MIT"
+requires-python = ">=3.12"
+dependencies = [
+    "aiohttp>=3.14,<4",
+    "pyadcp==1.0.0",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=8",
+    "pytest-asyncio>=0.24",
+]
+
+[tool.uv]
+package = false
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = [".", "tests"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
