@@ -10,7 +10,7 @@ Every control endpoint accepts GET or POST so any remote or script can use eithe
     /set/<command>/<value>   any ADCP setting, e.g. /set/hdr/auto  [?suffix=..][&wait=60]
     /get/<command>           read any ADCP setting
     /values?names=a,b:sfx    current values of preset-able settings, null where greyed out
-    /preset/<name>           apply a named group of settings, e.g. /preset/game  [&wait=20]
+    /preset/<name>           apply a named group of settings, e.g. /preset/game  [&wait=20][&force=1]
     /preset/<name>/verify    apply, reading every setting back after it is set and again at the end
     /presets                 list the configured presets
     PUT/DELETE /presets/<name>  save (JSON {"steps": [...]}) or remove a preset in PRESETS_FILE
@@ -143,6 +143,10 @@ SETTLE_READINGS = 2
 COOLDOWN = 20.0
 SWITCH_WAIT = 10.0
 _SIGNAL = re.compile(r"^\d+x\d+")
+ORDER_NOTE = (
+    "The order of steps may matter on this projector model: a later step can reset an earlier one, or a "
+    "setting can stay greyed out until another one is set. The preset's step order may need changing."
+)
 
 # Only simple identifiers may reach the projector; never forward raw text.
 _IDENT = re.compile(r"^[a-z0-9_]{1,32}$")
@@ -443,67 +447,115 @@ async def _run_preset(request: web.Request, verify: bool) -> web.Response:
     steps = request.app[PRESETS].get(name)
     if steps is None:
         raise web.HTTPNotFound(text=f"no preset {name!r}")
+    force = request.query.get("force", "").lower() in ("1", "true", "yes")
     active = request.app[ACTIVE]
     # One preset at a time, and active management stays out of the way meanwhile.
     async with active.preset_lock:
         active.preset_runs += 1
         try:
-            results = await _run_steps(request.app[PROJECTOR], name, steps, _wait_deadline(request), verify)
+            run = await _run_steps(
+                request.app[PROJECTOR], name, steps, _wait_deadline(request), verify=verify, force=force
+            )
         finally:
             active.rearm()
     if verify:
-        ok = all(
-            r["ok"] and r["now"]["confirmed"] and (r["final"].get("overridden") or r["final"]["confirmed"])  # type: ignore[index,union-attr]
-            for r in results
-        )
-        return _json(200, ok=ok, preset=name, verified=True, steps=results)
-    ok = all(r["ok"] for r in results)
-    return _json(200 if ok else 502, ok=ok, preset=name, steps=results)
+        return _json(200, preset=name, verified=True, **run)
+    return _json(200 if run["ok"] else 502, preset=name, **run)
 
 
 async def _run_steps(
-    projector: Projector, name: str, steps: list[Step], deadline: float, verify: bool
-) -> list[dict[str, object]]:
-    """Apply each step in order, all sharing one ?wait= window.
+    projector: Projector, name: str, steps: list[Step], deadline: float, *, verify: bool = False, force: bool = False
+) -> dict[str, object]:
+    """Apply each step in order, all sharing one ?wait= window, then check the result.
 
-    A step that fails is reported and the rest still run, so one setting the unit
-    greys out does not leave the others unapplied. With ``verify`` every setting is
-    read back right after it is set ("now") and once more after the last step
-    ("final"), which catches a later step undoing an earlier one.
+    Unless ``force``, a step whose setting already holds its value is skipped. The read
+    comes right before the step, because earlier steps (picture mode above all) change
+    what later ones find. A step that fails is reported and the rest still run, so one
+    setting the unit greys out does not leave the others unapplied.
+
+    Afterwards every setting is read back against the value its last step sets. Any that
+    differ are sent once more, in preset order, and everything is read again; what still
+    differs is returned in ``warnings``. With ``verify`` each setting is also read right
+    after it is set ("now"), and each step gets the final reading ("final").
     """
     results: list[dict[str, object]] = []
     for step in steps:
         command, value, suffix = step["command"], step["value"], step.get("suffix")
+        entry: dict[str, object] = {"command": command, "value": value, "suffix": suffix}
         try:
-            sent = await _apply_setting(projector, deadline, command, value, suffix)
-            entry: dict[str, object] = {"command": command, "value": sent, "suffix": suffix, "ok": True}
-            if verify:
-                now = await _read_back(projector, command, suffix)
-                entry["now"] = {**now, "confirmed": "error" not in now and _same(now["value"], sent)}
-            results.append(entry)
+            current = None if force else await _read_back(projector, command, suffix)
+            if current is not None and "error" not in current and _same(current["value"], value):
+                entry.update(ok=True, action="unchanged", skipped="unchanged")
+                if verify:
+                    entry["now"] = {**current, "confirmed": True}
+            else:
+                entry["value"] = await _apply_setting(projector, deadline, command, value, suffix)
+                entry.update(ok=True, action="set")
+                if verify:
+                    now = await _read_back(projector, command, suffix)
+                    entry["now"] = {**now, "confirmed": "error" not in now and _same(now["value"], entry["value"])}
         except (AdcpConnectionError, AdcpTimeoutError, AuthenticationError, OSError):
             raise  # projector gone: the remaining steps would fail the same way
         except (AdcpError, UnknownCommandError, CommandFormError, web.HTTPBadRequest) as err:
             detail = err.text if isinstance(err, web.HTTPException) else str(err)
             log.warning("preset %s: %s %s failed: %s", name, command, value, detail)
-            results.append(
-                {"command": command, "value": value, "suffix": suffix, "ok": False, "error": detail}
-            )
+            entry.update(ok=False, action="refused", error=detail)
+        results.append(entry)
+
+    last = {(r["command"], r["suffix"]): i for i, r in enumerate(results)}
+    order = sorted(last.values())
+    final: dict[int, dict[str, object]] = {}
+
+    async def check(indices: list[int]) -> list[int]:
+        for i in indices:
+            r = results[i]
+            read = await _read_back(projector, str(r["command"]), r["suffix"])  # type: ignore[arg-type]
+            final[i] = {**read, "confirmed": "error" not in read and _same(read["value"], r["value"])}
+        return [i for i in indices if not final[i]["confirmed"]]
+
+    wrong = await check(order)
+    if wrong:
+        for i in wrong:
+            r = results[i]
+            try:
+                await _apply_setting(projector, deadline, str(r["command"]), str(r["value"]), r["suffix"])  # type: ignore[arg-type]
+            except (AdcpConnectionError, AdcpTimeoutError, AuthenticationError, OSError):
+                raise
+            except (AdcpError, UnknownCommandError, CommandFormError, web.HTTPBadRequest) as err:
+                r["error"] = err.text if isinstance(err, web.HTTPException) else str(err)
+            r["action"] = "re-sent"
+        wrong = await check(order)
+        for i in order:
+            if results[i]["action"] == "re-sent":
+                results[i]["ok"] = i not in wrong
+    warnings = []
+    for i in wrong:
+        r, read = results[i], final[i]
+        actual = read.get("error") or read["value"]
+        log.warning("preset %s: %s%s did not stick: expected %s, projector reports %s", name, r["command"],
+                    f" --{r['suffix']}" if r["suffix"] else "", r["value"], actual)
+        warnings.append({"command": r["command"], "suffix": r["suffix"], "expected": r["value"], "actual": actual})
+
+    actions = [r["action"] for r in results]
+    summary = ", ".join(f"{actions.count(a)} {a}" for a in ("set", "unchanged", "re-sent", "refused") if a in actions)
+    run: dict[str, object] = {"summary": summary, "steps": results, "warnings": warnings}
+    if warnings:
+        run["note"] = ORDER_NOTE
     if verify:
-        last = {(r["command"], r["suffix"]): i for i, r in enumerate(results)}
-        for i, entry in enumerate(results):
-            if not entry["ok"]:
-                continue
-            if last[(entry["command"], entry["suffix"])] != i:
-                entry["final"] = {"overridden": True}
-                continue
-            final = await _read_back(projector, str(entry["command"]), entry["suffix"])  # type: ignore[arg-type]
-            entry["final"] = {**final, "confirmed": "error" not in final and _same(final["value"], entry["value"])}
-    return results
+        for i, r in enumerate(results):
+            r["final"] = final[i] if last[(r["command"], r["suffix"])] == i else {"overridden": True}
+        run["ok"] = all(
+            r["ok"] and ("now" not in r or r["now"]["confirmed"])  # type: ignore[index]
+            and (r["final"].get("overridden") or r["final"]["confirmed"])  # type: ignore[attr-defined,index]
+            for r in results
+        )
+    else:
+        run["ok"] = all(r["ok"] for r in results) and not warnings
+    return run
 
 
 async def apply_preset(request: web.Request) -> web.Response:
-    """/preset/<name>[?wait=20]: 200 if every step landed."""
+    """/preset/<name>[?wait=20][&force=1]: 200 if every setting ends up as the preset says."""
     return await _run_preset(request, verify=False)
 
 
@@ -866,16 +918,15 @@ class Active:
         async with self.preset_lock:
             self.preset_runs += 1
             try:
-                results = await _run_steps(
-                    self.app[PROJECTOR], name, self.app[PRESETS][name], loop.time() + SWITCH_WAIT, verify=False
-                )
+                run = await _run_steps(self.app[PROJECTOR], name, self.app[PRESETS][name], loop.time() + SWITCH_WAIT)
             finally:
                 self._cooldown_until = loop.time() + COOLDOWN
-        failed = [str(r["command"]) for r in results if not r["ok"]]
+        failed = [str(r["command"]) for r in run["steps"] if not r["ok"]]  # type: ignore[attr-defined]
         self.last_action = {"time": _now(), "state": state, "preset": name, "from": mode, "to": modes[state],
-                            "reason": reason, "ok": not failed, "failed": failed}
-        log.info("active: %s: ran preset %s (picture mode %s -> %s)%s", reason, name, mode, modes[state],
-                 f"; refused: {', '.join(failed)}" if failed else "")
+                            "reason": reason, "ok": run["ok"], "failed": failed, "summary": run["summary"],
+                            "warnings": run["warnings"]}
+        log.info("active: %s: ran preset %s (picture mode %s -> %s): %s", reason, name, mode, modes[state],
+                 run["summary"])
         if self.reading:
             self.reading["picture_mode"] = str(modes[state])
 
